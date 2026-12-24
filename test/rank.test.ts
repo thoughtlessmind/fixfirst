@@ -2,59 +2,67 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
-import { commandState } from '../src/collect.ts'
+import { test, type TestContext } from 'node:test'
+import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
-import { isMajorJump, rank, type Finding, type Formula, type OsvRecord } from '../src/rank.ts'
+import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
+import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
-const formula = (over: Partial<Formula> = {}): Formula => ({ latest: '1.1.0', pinned: false, requested: true, usedBy: [], command: 'active', ...over })
-const finding = (name: string, ids: string[], severity = 'HIGH'): Finding => ({
-  formula: name, version: '1.0.0', tag: 'v1.0.0', vulnerabilities: ids.map((id) => ({ id, severity, summary: id })),
+const vuln = (id: string, over: Partial<Vuln> = {}): Vuln => ({ id, fixed: true, severity: 'HIGH', summary: id, ...over })
+const pkg = (name: string, vulns: Vuln[], over: Partial<Package> = {}): Package => ({
+  name, from: '1.0.0', to: '1.1.0', vulns, command: 'active', requested: true, usedBy: [], upgrade: '', notes: [], ...over,
 })
-const record = (id: string, over: { versions?: string[]; fixed?: boolean; v4?: string } = {}): OsvRecord => ({
-  id,
-  published: '2026-12-01T00:00:00Z',
-  severity: over.v4 ? [{ type: 'CVSS_V4', score: over.v4 }] : [],
-  affected: [{ versions: over.versions ?? ['v1.0.0'], ranges: [{ events: over.fixed === false ? [{}] : [{ fixed: 'abc' }] }] }],
-})
-const run = (findings: Finding[], formulae: Record<string, Formula>, records: OsvRecord[], exploited: string[] = []) =>
-  rank({ findings, formulae: new Map(Object.entries(formulae)), records: new Map(records.map((r) => [r.id, r])), exploited: new Map(exploited.map((id) => [id, 'Acme Server'])), now: new Date('2026-12-11T00:00:00Z') })
+const run = (packages: Package[], records: OsvRecord[] = [], exploited: string[] = []) =>
+  rank(packages, {
+    records: new Map(records.map((r) => [r.id, r])),
+    exploited: new Map(exploited.map((id) => [id, 'Acme Server'])),
+    now: new Date('2026-12-11T00:00:00Z'),
+  })
+const tempDir = (t: TestContext) => {
+  const root = mkdtempSync(join(tmpdir(), 'fixfirst-test-'))
+  t.after(() => rmSync(root, { recursive: true }))
+  return root
+}
 
-test('many vulnerabilities in one package become one fix', () => {
-  const { fixes, unfixed } = run([finding('a', ['X1', 'X2', 'X3'])], { a: formula() }, ['X1', 'X2', 'X3'].map((id) => record(id)))
-  assert.equal(fixes.length, 1)
-  assert.equal(fixes[0].fixes.length, 3)
-  assert.equal(fixes[0].daysKnown, 10)
-  assert.deepEqual(unfixed, [])
-})
-
-test('an upgrade is not called a fix when it is still affected, has no fix, or has no record', () => {
-  const { fixes, unfixed } = run([finding('a', ['STILL', 'NOFIX', 'NORECORD'])], { a: formula() }, [
-    record('STILL', { versions: ['v1.0.0', 'v1.1.0'] }), record('NOFIX', { fixed: false }),
-  ])
-  assert.deepEqual(fixes, [])
-  assert.equal(unfixed[0].ids.length, 3)
-  assert.equal(unfixed[0].upgradeWontHelp, true)
+test('many vulnerabilities in one package become one fix, and the rest are reported', () => {
+  const { fixes, unfixed } = run([pkg('a', [vuln('X1'), vuln('X2'), vuln('LEFT', { fixed: false })])], [{ id: 'X1', published: '2026-12-01T00:00:00Z' }])
+  assert.deepEqual([fixes.length, fixes[0].fixes, fixes[0].remaining, fixes[0].daysKnown], [1, ['X1', 'X2'], ['LEFT'], 10])
+  assert.equal(unfixed[0].upgradeWontHelp, false)
 })
 
-test("a Homebrew rebuild of the same version isn't a fix", () => {
-  assert.deepEqual(run([finding('a', ['X'])], { a: formula({ latest: '1.0.0_1' }) }, [record('X')]).fixes, [])
+test('an upgrade that fixes nothing is not a fix', () => {
+  const { fixes, unfixed } = run([pkg('a', [vuln('X', { fixed: false })])])
+  assert.deepEqual([fixes, unfixed[0].upgradeWontHelp], [[], true])
 })
 
 test('exploited beats severity, then severity, then the copy you run', () => {
   const { fixes } = run(
-    [finding('shadowed', ['A']), finding('active', ['B']), finding('critical', ['C'], 'CRITICAL'), finding('exploited', ['D'], 'LOW')],
-    { shadowed: formula({ command: 'shadowed', requested: false }), active: formula(), critical: formula({ command: 'none' }), exploited: formula() },
-    ['A', 'B', 'C', 'D'].map((id) => record(id)),
-    ['D'],
+    [
+      pkg('shadowed', [vuln('A')], { command: 'shadowed', requested: false }),
+      pkg('active', [vuln('B')]),
+      pkg('critical', [vuln('C', { severity: 'CRITICAL' })], { command: 'none' }),
+      pkg('exploited', [vuln('D', { severity: 'LOW' })]),
+    ],
+    [{ id: 'D', aliases: ['CVE-D'] }],
+    ['CVE-D'],
   )
-  assert.deepEqual(fixes.map((f) => f.formula), ['exploited', 'critical', 'active', 'shadowed'])
+  assert.deepEqual(fixes.map((f) => f.name), ['exploited', 'critical', 'active', 'shadowed'])
 })
 
-test('severity comes from CVSS v4 when Homebrew says UNKNOWN, and stays unknown otherwise', () => {
+test('severity falls back to the OSV rating, then CVSS v4, and otherwise stays unknown', () => {
   const v4 = 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N'
-  const { fixes } = run([finding('a', ['X'], 'UNKNOWN'), finding('b', ['Y'], 'UNKNOWN')], { a: formula(), b: formula() }, [record('X', { v4 }), record('Y')])
-  assert.deepEqual(fixes.map((f) => f.severity), ['CRITICAL', 'UNKNOWN'])
+  const bare = (id: string) => pkg(id, [vuln(id, { severity: 'UNKNOWN' })])
+  const { fixes } = run(
+    [bare('none'), bare('moderate'), bare('v4'), bare('MAL-1')],
+    [{ id: 'moderate', database_specific: { severity: 'MODERATE' } }, { id: 'v4', severity: [{ type: 'CVSS_V4', score: v4 }] }],
+  )
+  assert.deepEqual(Object.fromEntries(fixes.map((f) => [f.name, f.severity])), { v4: 'CRITICAL', 'MAL-1': 'CRITICAL', moderate: 'MEDIUM', none: 'UNKNOWN' })
+})
+
+test('Windows-only vulnerabilities are set aside', () => {
+  const titles = { X: 'Command injection on Windows when spawning batch files', BOTH: 'Command injection on Windows and macOS' }
+  const { fixes, windowsOnly } = run([pkg('a', Object.entries(titles).map(([id, summary]) => vuln(id, { summary })))])
+  assert.deepEqual([fixes[0].fixes, windowsOnly], [['BOTH'], ['X']])
 })
 
 test('CVSS v4 scores match the published examples', () => {
@@ -64,34 +72,60 @@ test('CVSS v4 scores match the published examples', () => {
   assert.equal(severityV4('nonsense'), 'UNKNOWN')
 })
 
-test('Windows-only vulnerabilities are set aside', () => {
-  const f = finding('a', ['X'])
-  f.vulnerabilities[0].summary = 'Command injection on Windows'
-  const { fixes, unfixed, windowsOnly } = run([f], { a: formula() }, [record('X')])
-  assert.deepEqual([fixes, unfixed, windowsOnly], [[], [], ['X']])
-})
-
 test('major jumps treat 0.x minors as breaking', () => {
   assert.equal(isMajorJump('14.4.0', '15.2.0'), true)
   assert.equal(isMajorJump('0.6.0', '0.7.0'), true)
   assert.equal(isMajorJump('2.36.44', '2.44.8'), false)
 })
 
-test('commandState finds which copy the shell runs', () => {
-  const root = mkdtempSync(join(tmpdir(), 'fixfirst-'))
-  try {
-    for (const dir of ['keg/bin', 'linked', 'other']) mkdirSync(join(root, dir), { recursive: true })
-    for (const file of ['keg/bin/tool', 'other/tool']) { writeFileSync(join(root, file), ''); chmodSync(join(root, file), 0o755) }
-    symlinkSync(join(root, 'keg/bin/tool'), join(root, 'linked/tool'))
-    const state = (formula: string, ...dirs: string[]) => commandState(formula, join(root, 'keg'), dirs.map((d) => join(root, d)).join(':'))
-    assert.equal(state('tool', 'linked', 'other'), 'active')
-    assert.equal(state('tool', 'other', 'linked'), 'shadowed')
-    assert.equal(state('tool'), 'none')
-    // Only a side command comes from the keg: the main one still decides.
-    writeFileSync(join(root, 'keg/bin/side'), '')
-    symlinkSync(join(root, 'keg/bin/side'), join(root, 'linked/side'))
-    assert.equal(state('tool@3', 'other', 'linked'), 'shadowed')
-  } finally {
-    rmSync(root, { recursive: true })
+test('a Homebrew upgrade counts only when OSV has a fix and clears the new version', () => {
+  const finding: Finding = { formula: 'a', version: '1.0.0', tag: 'v1.0.0', vulnerabilities: [] }
+  const record = (versions: string[], fixed = 'abc'): OsvRecord => ({ id: 'X', affected: [{ versions, ranges: [{ events: [{ fixed }] }] }] })
+  assert.equal(isFixedBy(finding, '1.1.0', record(['v1.0.0'])), true)
+  assert.equal(isFixedBy(finding, '1.1.0', record(['v1.0.0', 'v1.1.0'])), false)
+  assert.equal(isFixedBy(finding, '1.1.0', record(['v1.0.0'], '')), false)
+  assert.equal(isFixedBy(finding, '1.0.0_1', record(['v1.0.0'])), false)
+  assert.equal(isFixedBy(finding, '1.1.0'), false)
+})
+
+test('commandState finds which copy the shell runs', (t) => {
+  const root = tempDir(t)
+  for (const dir of ['keg/bin', 'linked', 'other']) mkdirSync(join(root, dir), { recursive: true })
+  for (const file of ['keg/bin/tool', 'keg/bin/side', 'other/tool']) { writeFileSync(join(root, file), ''); chmodSync(join(root, file), 0o755) }
+  for (const name of ['tool', 'side']) symlinkSync(join(root, 'keg/bin', name), join(root, 'linked', name))
+  const state = (...dirs: string[]) => commandState('tool@3', join(root, 'keg'), dirs.map((d) => join(root, d)).join(':'))
+  assert.equal(state('linked', 'other'), 'active')
+  assert.equal(state('other', 'linked'), 'shadowed') // `side` still comes from the keg, but `tool` decides
+  assert.equal(state(), 'none')
+})
+
+test('Node stays on its major until that major is out of support', () => {
+  const releases = [{ version: 'v27.0.0', lts: false as const }, { version: 'v26.9.0', lts: 'B' }, { version: 'v26.10.0', lts: 'B' }, { version: 'v25.2.0', lts: false as const }]
+  const schedule = { v25: { end: '2026-06-01' }, v26: { end: '2029-04-30' } }
+  const target = (v: string) => nodeTarget(v, releases, schedule, new Date('2026-12-11'))
+  assert.equal(target('26.1.0'), '26.10.0')
+  assert.equal(target('26.10.0'), null)
+  assert.equal(target('25.2.0'), '26.10.0')
+})
+
+test('the Node upgrade command matches how it was installed', () => {
+  assert.equal(nodeUpgrade('/u/.local/share/mise/installs/node/24.1.0/bin/node', '24.1.0', '24.2.0'), 'mise install node@24.2.0')
+  assert.equal(nodeUpgrade('/u/.nvm/versions/node/v24.1.0/bin/node', '24.1.0', '24.2.0'), 'nvm install 24.2.0 --reinstall-packages-from=24.1.0')
+  assert.equal(nodeUpgrade('/u/.hermes/node/bin/node', '24.1.0', '24.2.0'), '')
+})
+
+test('readTools finds nested and scoped dependencies but skips linked projects', (t) => {
+  const root = tempDir(t)
+  const add = (path: string, name: string) => {
+    mkdirSync(join(root, path), { recursive: true })
+    writeFileSync(join(root, path, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
   }
+  add('global/@s/tool', '@s/tool')
+  add('global/@s/tool/node_modules/a', 'a')
+  add('global/@s/tool/node_modules/a/node_modules/b', 'b')
+  add('project', 'secret-project')
+  symlinkSync(join(root, 'project'), join(root, 'global/secret-project'))
+  assert.deepEqual(readTools(join(root, 'global')), [
+    { name: '@s/tool', version: '1.0.0', deps: [{ name: 'a', version: '1.0.0' }, { name: 'b', version: '1.0.0' }] },
+  ])
 })

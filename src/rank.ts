@@ -1,27 +1,46 @@
 import { SEVERITIES, severityV4, type Severity } from './cvss.ts'
 
-export type BrewVuln = { id: string; severity: string; summary: string | null; aliases?: string[] }
-export type Finding = { formula: string; version: string; tag: string; vulnerabilities: BrewVuln[] }
 export type OsvRecord = {
   id: string
+  aliases?: string[]
+  summary?: string
+  details?: string
   published?: string
   severity?: { type: string; score: string }[]
+  database_specific?: { severity?: string }
   affected?: { versions?: string[]; ranges?: { events: { fixed?: string }[] }[] }[]
+}
+export type Vuln = {
+  id: string
+  /** Does the upgrade clear it? */
+  fixed: boolean
+  severity?: string
+  summary?: string | null
+  aliases?: string[]
+  /** The bundled dependency it is in, when it isn't in the package itself. */
+  inside?: string
 }
 /** active: your shell runs this copy. shadowed: your shell runs another copy. none: no command on PATH. */
 export type Command = 'active' | 'shadowed' | 'none'
-export type Formula = { latest?: string; pinned: boolean; requested: boolean; usedBy: string[]; command: Command }
-export type Input = {
-  findings: Finding[]
-  formulae: Map<string, Formula>
+export type Package = {
+  name: string
+  from: string
+  /** null when there is nothing newer. */
+  to: string | null
+  vulns: Vuln[]
+  command: Command
+  requested: boolean
+  usedBy: string[]
+  upgrade: string
+  notes: string[]
+}
+export type Known = {
   records: Map<string, OsvRecord>
   /** CVE id to the product CISA saw it exploited in, which may not be this package. */
   exploited: Map<string, string>
   now: Date
 }
-export type Fix = {
-  formula: string
-  from: string
+export type Fix = Omit<Package, 'vulns' | 'to'> & {
   to: string
   severity: Severity
   exploitedIn: string | null
@@ -29,32 +48,31 @@ export type Fix = {
   remaining: string[]
   worst: string | null
   daysKnown: number | null
-  usedBy: string[]
-  requested: boolean
-  command: Command
-  pinned: boolean
-  majorJump: boolean
 }
-export type Unfixed = { formula: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; upgradeWontHelp: boolean }
+export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; upgradeWontHelp: boolean }
 
 const level = (s: Severity) => SEVERITIES.indexOf(s)
 
-function severityOf(v: BrewVuln, record?: OsvRecord): Severity {
-  const known = SEVERITIES.find((s) => s === v.severity)
-  if (known && known !== 'UNKNOWN') return known
+function severityOf(v: Vuln, record?: OsvRecord): Severity {
+  if (v.id.startsWith('MAL-')) return 'CRITICAL' // OSV's ids for malicious packages, which carry no rating
+  for (const text of [v.severity, record?.database_specific?.severity]) {
+    const name = text?.toUpperCase().replace('MODERATE', 'MEDIUM')
+    const known = SEVERITIES.find((s) => s === name)
+    if (known && known !== 'UNKNOWN') return known
+  }
   const v4 = record?.severity?.find((s) => s.type === 'CVSS_V4')
   return v4 ? severityV4(v4.score) : 'UNKNOWN'
 }
 
-/** Fixed only if OSV knows of a fix and does not list the new version as affected. */
-function isFixedBy(newTag: string | null, record?: OsvRecord): boolean {
-  const affected = record?.affected ?? []
-  const hasFix = affected.some((a) => a.ranges?.some((r) => r.events.some((e) => e.fixed)))
-  return newTag !== null && hasFix && !affected.some((a) => a.versions?.includes(newTag))
+function titleOf(v: Vuln, record?: OsvRecord): string | null {
+  const title = v.summary || record?.summary || record?.details?.split(/\n|(?<=\.)\s/)[0]
+  if (!title) return null
+  const short = title.length > 160 ? `${title.slice(0, 159)}…` : title
+  return v.inside ? `${short} (in ${v.inside}, which it bundles)` : short
 }
 
 // shortcut: reads the advisory title, since OSV has no platform field for these; revisit if it does
-export const isWindowsOnly = (v: BrewVuln) => /\bon Windows\.?$/i.test(v.summary ?? '')
+const isWindowsOnly = (title: string | null) => /\bon Windows\b/i.test(title ?? '') && !/mac|linux|unix|platforms/i.test(title ?? '')
 
 export function isMajorJump(from: string, to: string): boolean {
   const [a, b] = [from.split('.'), to.split('.')]
@@ -66,61 +84,54 @@ function exposure(f: Fix): number {
   return f.requested || f.usedBy.length > 0 ? 1 : 0
 }
 
-export function rank({ findings, formulae, records, exploited, now }: Input): { fixes: Fix[]; unfixed: Unfixed[]; windowsOnly: string[] } {
+export function rank(packages: Package[], { records, exploited, now }: Known): { fixes: Fix[]; unfixed: Unfixed[]; windowsOnly: string[] } {
   const fixes: Fix[] = []
   const unfixed: Unfixed[] = []
-  const windowsOnly = findings.flatMap((f) => f.vulnerabilities.filter(isWindowsOnly).map((v) => v.id))
+  const windowsOnly: string[] = []
 
-  for (const { formula, version, tag, vulnerabilities } of findings) {
-    const info = formulae.get(formula)
-    // Homebrew's _1 suffix is its own rebuild number; upstream tags never carry it.
-    const upstream = info?.latest?.replace(/_\d+$/, '')
-    const newTag = upstream && tag.includes(version) ? tag.replace(version, upstream) : null
-
-    const vulns = vulnerabilities
-      .filter((v) => !isWindowsOnly(v))
-      .map((v) => {
-        const record = records.get(v.id)
-        return {
-          id: v.id,
-          summary: v.summary,
-          severity: severityOf(v, record),
-          exploitedIn: [v.id, ...(v.aliases ?? [])].map((id) => exploited.get(id)).find(Boolean) ?? null,
-          published: record?.published,
-          fixed: isFixedBy(newTag, record),
-        }
-      })
+  for (const { vulns: raw, to, ...pkg } of packages) {
+    const all = raw.map((v) => {
+      const record = records.get(v.id)
+      const ids = [v.id, ...(v.aliases ?? []), ...(record?.aliases ?? [])]
+      return {
+        id: v.id,
+        fixed: v.fixed,
+        title: titleOf(v, record),
+        severity: severityOf(v, record),
+        exploitedIn: ids.map((id) => exploited.get(id)).find(Boolean) ?? null,
+        published: record?.published,
+      }
+    })
+    windowsOnly.push(...all.filter((v) => isWindowsOnly(v.title)).map((v) => v.id))
+    const vulns = all
+      .filter((v) => !isWindowsOnly(v.title))
       .sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity))
+    const maxSeverity = (vs: typeof vulns) => vs.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN')
     const cleared = vulns.filter((v) => v.fixed)
     const left = vulns.filter((v) => !v.fixed)
 
-    if (info?.latest && cleared.length > 0) {
+    if (to && cleared.length > 0) {
       const dates = cleared.flatMap((v) => (v.published ? [Date.parse(v.published)] : []))
       fixes.push({
-        formula,
-        from: version,
-        to: info.latest,
-        severity: cleared.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN'),
+        ...pkg,
+        to,
+        notes: [...(isMajorJump(pkg.from, to) ? [`major version jump (${pkg.from} → ${to}), so check its release notes`] : []), ...pkg.notes],
+        severity: maxSeverity(cleared),
         exploitedIn: cleared[0].exploitedIn,
         fixes: cleared.map((v) => v.id),
         remaining: left.map((v) => v.id),
-        worst: cleared[0].summary,
+        worst: cleared[0].title,
         daysKnown: dates.length ? Math.floor((now.getTime() - Math.min(...dates)) / 86_400_000) : null,
-        usedBy: info.usedBy,
-        requested: info.requested,
-        command: info.command,
-        pinned: info.pinned,
-        majorJump: isMajorJump(version, info.latest),
       })
     }
     if (left.length > 0) {
       unfixed.push({
-        formula,
-        version,
-        severity: left.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN'),
+        name: pkg.name,
+        version: pkg.from,
+        severity: maxSeverity(left),
         exploitedIn: left[0].exploitedIn,
         ids: left.map((v) => v.id),
-        upgradeWontHelp: Boolean(info?.latest) && cleared.length === 0,
+        upgradeWontHelp: to !== null && cleared.length === 0,
       })
     }
   }

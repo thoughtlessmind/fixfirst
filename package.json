@@ -2,7 +2,7 @@
   "name": "fixfirst",
   "version": "0.0.0",
   "private": true,
-  "description": "Ranks the few Homebrew upgrades that fix real vulnerabilities on your Mac",
+  "description": "Ranks the few Homebrew, Node.js and global npm upgrades that fix real vulnerabilities on your Mac",
   "type": "module",
   "engines": {
     "node": ">=24"
