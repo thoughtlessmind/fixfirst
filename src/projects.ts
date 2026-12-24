@@ -226,7 +226,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
   const packages: Package[] = []
   const queue = projects.flatMap((project, i) => (before[i].size > 0 ? [{ project, vulns: before[i] }] : []))
   const total = queue.length
-  progress(`Found ${all.length} projects, ${total} with vulnerabilities. Trying updates on temporary copies...`)
+  progress(`Projects found: ${all.length}, ${total} with vulnerabilities. Trying updates on temporary copies...`)
   const worker = async () => {
     for (let job = queue.shift(); job; job = queue.shift()) {
       const { project, vulns } = job

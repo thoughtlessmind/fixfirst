@@ -276,7 +276,7 @@ test('findSkills reads the install record, follows links once, and honours the b
   symlinkSync(join(home, '.agents/skills/mine'), join(home, '.claude/skills/mine'))
   const hash = treeHash(join(home, '.agents/skills/known'))
   write('.agents/.skill-lock.json', JSON.stringify({ skills: { known: { source: 'o/r', sourceType: 'github', skillPath: 'skills/known/SKILL.md', skillFolderHash: hash } } }))
-  write('plugin/hooks/hooks.json', '{}')
+  write('plugin/.claude-plugin/plugin.json', JSON.stringify({ mcpServers: { x: { command: 'npx' } } }))
   write('.claude/plugins/installed_plugins.json', JSON.stringify({ plugins: { 'p@m': [{ installPath: join(home, 'plugin'), gitCommitSha: 'abc' }] } }))
   write('.claude/plugins/known_marketplaces.json', JSON.stringify({ m: { source: { source: 'github', repo: 'o/market' } } }))
   write('.claude/plugins/marketplaces/m/.claude-plugin/marketplace.json', JSON.stringify({ plugins: [{ name: 'p', source: './plugins/p' }] }))
@@ -310,4 +310,12 @@ test('reviewSkills covers every kind of result', () => {
   assert.deepEqual(review.newer, [{ repo: 'o/ok', names: ['newer', 'moved'], link: 'https://github.com/o/ok/compare/c1...HEAD' }, { repo: 'o/tags', names: ['tagged'], link: 'https://github.com/o/tags/compare/v1...HEAD' }])
   assert.deepEqual(review.gone.map((g) => g.names), [['removed'], ['deleted'], ['old']])
   assert.deepEqual([review.edited, review.unknown, review.unchecked, review.blocked], [['edited'], ['mine'], ['limited'], [{ name: 'blocked', reason: 'bad' }]])
+})
+
+test("a source's own rating beats the database's, and a missing one falls back to it", () => {
+  const rated = (id: string, severity?: string) => pkg(id, [vuln(id, { severity })])
+  const record = (id: string): [string, OsvRecord] => [id, { id, database_specific: { severity: 'CRITICAL' } }]
+  const known = { records: new Map(['A', 'B', 'C'].map(record)), exploited: new Map(), now: new Date('2026-12-24') }
+  const { fixes } = rank([rated('A', 'high'), rated('B', 'unknown'), rated('C')], known)
+  assert.deepEqual(Object.fromEntries(fixes.map((f) => [f.name, f.severity])), { A: 'HIGH', B: 'CRITICAL', C: 'CRITICAL' })
 })

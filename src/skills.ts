@@ -119,6 +119,12 @@ export function findSkills(home: string): Skill[] {
   return [...skills, ...findPlugins(join(home, '.claude/plugins'))]
 }
 
+/** Plugins can start programs from their manifest alone, with no script in the folder. */
+function declaresCommands(dir: string): boolean {
+  const manifest = readJson<Record<string, unknown>>(join(dir, '.claude-plugin/plugin.json'))
+  return ['mcpServers', 'lspServers', 'hooks'].some((key) => manifest?.[key])
+}
+
 type PluginSource = string | { source?: string; repo?: string; url?: string; path?: string; sha?: string; ref?: string }
 
 function findPlugins(root: string): Skill[] {
@@ -143,7 +149,7 @@ function findPlugins(root: string): Skill[] {
         commit: install.gitCommitSha,
         pinned: typeof source === 'object' ? source.sha : undefined,
         blocked: block && (block.text || block.reason || 'no reason given'),
-        runsCode: runsCode(install.installPath),
+        runsCode: runsCode(install.installPath) || declaresCommands(install.installPath),
       },
     ]
   })

@@ -7,6 +7,8 @@ npx fixfirst              # this Mac
 npx fixfirst ~/code       # and the npm and pnpm projects in ~/code
 ```
 
+Part of a real run, with the project renamed:
+
 ```text
 460 vulnerabilities in 22 places. Checked 1 project. 14 upgrades would help.
 
@@ -17,10 +19,18 @@ npx fixfirst ~/code       # and the npm and pnpm projects in ~/code
    Who runs it: your shell runs a different copy; this one is used by cocoapods
    $ brew upgrade ruby
 
-2. ~/code/shop  [CRITICAL]
+4. ~/code/shop  [CRITICAL]
    Fixes 83 vulnerabilities; 1 would remain in prismjs 1.27.0. Oldest has been public for 315 days
+   Worst: Next.js: Unauthenticated Remote Code Execution in Image Optimization API when SVG files are used (in next 16.1.6)
    23 of these are only in development dependencies
+   Before upgrading: commit first and run your tests afterwards, because this updates every dependency within your version ranges
    $ cd ~/code/shop && pnpm update && pnpm update next@16.5.3
+
+Skills to review (67 skills and plugins found)
+  Doesn't match what was installed (edited, or an old copy): research
+  Newer version: stripe-best-practices
+    Read the changes before you update: https://github.com/stripe/ai/compare/ddbb32594e7e...HEAD
+  What the skills say was NOT checked for malicious instructions. Snyk Agent Scan and Cisco skill-scanner try to do that.
 ```
 
 It never upgrades anything. You choose which commands to run.
