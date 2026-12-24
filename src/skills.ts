@@ -180,18 +180,27 @@ export function reviewSkills(skills: Skill[], sources: Map<string, Source>): Rev
     const latest = source.trees.get(s.ref)
     const old = s.savedHash ?? (s.commit && source.trees.get(s.commit)?.get(s.folder))
     let changed: boolean | null = null
+    let to = s.pinned?.slice(0, 12) ?? s.ref
     if (s.pinned && s.commit) changed = s.pinned !== s.commit
     else if (!s.savedHash && !s.folder && s.commit && source.head) changed = s.commit !== source.head
     else if (latest && old) {
-      if (latest.has(s.folder)) changed = latest.get(s.folder) !== old
-      else {
+      if (latest.has(s.folder)) {
+        changed = latest.get(s.folder) !== old
+        // Installed from a tag, which never moves, so also look at what's current.
+        const current = source.trees.get('HEAD')?.get(s.folder)
+        if (!changed && s.savedHash && s.ref !== 'HEAD' && current) {
+          changed = current !== old
+          to = 'HEAD'
+        }
+      } else {
         add(gone, `${s.repo}/removed`, { repo: s.repo, names: [s.name], link: url, why: 'the repository no longer has it' })
         continue
       }
     }
     if (changed === null) review.unchecked.push(s.name)
     // One link per starting commit, because that's what the comparison is against.
-    if (changed) add(newer, `${s.repo}@${s.commit}`, { repo: s.repo, names: [s.name], link: s.commit ? `${url}/compare/${s.commit.slice(0, 12)}...${s.pinned?.slice(0, 12) ?? s.ref}` : `${url}/commits` })
+    const since = s.commit?.slice(0, 12) ?? (s.ref !== to ? s.ref : null)
+    if (changed) add(newer, `${s.repo}@${since}`, { repo: s.repo, names: [s.name], link: since ? `${url}/compare/${since}...${to}` : `${url}/commits` })
   }
   review.newer = [...newer.values()]
   review.gone = [...gone.values()]
@@ -225,7 +234,7 @@ async function lookUp(repo: string, skills: Skill[]): Promise<Source> {
   try {
     const archived = isArchived(repo)
     await git('init', '-q', '--bare')
-    const refs = new Set(skills.filter((s) => !s.pinned).flatMap((s) => [s.ref, ...(!s.savedHash && s.folder && s.commit ? [s.commit] : [])]))
+    const refs = new Set(skills.filter((s) => !s.pinned).flatMap((s) => [s.ref, ...(s.savedHash ? ['HEAD'] : s.folder && s.commit ? [s.commit] : [])]))
     for (const ref of refs.size ? refs : ['HEAD']) {
       if (!/^\w[\w./-]*$/.test(ref)) continue
       await git('fetch', '-q', '--depth=1', '--filter=blob:none', url, ref)

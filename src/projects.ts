@@ -9,7 +9,7 @@ import { isMajorJump, type Package } from './rank.ts'
 const run = promisify(execFile)
 
 type Manager = 'npm' | 'pnpm'
-type Project = { dir: string; label: string; manager: Manager; deps: Dep[]; members: string[]; ownRegistry: boolean }
+type Project = { dir: string; label: string; manager: Manager; deps: Dep[]; members: string[]; ownRegistry: boolean; lock: string; /** other folders with the very same lockfile */ copies: string[] }
 type Manifest = { packageManager?: string; devEngines?: unknown; dependencies?: object; devDependencies?: object; optionalDependencies?: object }
 type NpmLock = { packages?: Record<string, { name?: string; version?: string; resolved?: string; link?: boolean; dev?: boolean }> }
 type Lock = { deps: Dep[]; /** workspace folders, relative to the lockfile */ members: string[] }
@@ -109,7 +109,8 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
         } else {
           const scopes = [...npmrc.matchAll(/^\s*(@[^:\s]+):registry\s*=/gm)].map(([, scope]) => `${scope}/`)
           for (const manager of used) {
-            const { deps, members } = { npm: readNpmLock, pnpm: readPnpmLock }[manager](readFileSync(join(dir, LOCKS[manager]), 'utf8'))
+            const lock = readFileSync(join(dir, LOCKS[manager]), 'utf8')
+            const { deps, members } = { npm: readNpmLock, pnpm: readPnpmLock }[manager](lock)
             projects.push({
               dir,
               label: used.length > 1 ? `${label} (${manager})` : label,
@@ -117,6 +118,8 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
               deps: deps.filter((d) => !scopes.some((s) => d.name.startsWith(s))),
               members,
               ownRegistry: scopes.length > 0,
+              lock,
+              copies: [],
             })
           }
         }
@@ -136,6 +139,12 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
   }
   visit(resolve(root))
   return { projects, warnings }
+}
+
+/** Clones and worktrees of one project would otherwise fill the list with the same fix. */
+export function mergeCopies(projects: Project[]): Project[] {
+  const byLock = Map.groupBy(projects, (p) => `${p.manager}\n${p.lock}`)
+  return [...byLock.values()].map(([first, ...rest]) => ({ ...first, copies: rest.map((p) => p.label) }))
 }
 
 /** Newest stable version that shouldn't break anything, or null when there is nothing newer. */
@@ -204,10 +213,11 @@ async function tryUpdate(project: Project): Promise<{ deps: Dep[]; commands: str
   }
 }
 
-export async function scanProjects(roots: string[]): Promise<{ packages: Package[]; warnings: string[]; projects: number }> {
+export async function scanProjects(roots: string[], progress = (_: string) => {}): Promise<{ packages: Package[]; warnings: string[]; projects: number }> {
   const found = roots.map(findProjects)
   const warnings = found.flatMap((f) => f.warnings)
-  const projects = [...new Map(found.flatMap((f) => f.projects).map((p) => [p.label, p])).values()]
+  const all = [...new Map(found.flatMap((f) => f.projects).map((p) => [p.label, p])).values()]
+  const projects = mergeCopies(all)
   const scopes = projects.length ? await privateScopes() : []
   const isPublic = (d: Dep) => !scopes.some((s) => d.name.startsWith(s))
   for (const p of projects) p.deps = p.deps.filter(isPublic)
@@ -215,6 +225,8 @@ export async function scanProjects(roots: string[]): Promise<{ packages: Package
   const before = await vulnsIn(projects.map((p) => p.deps))
   const packages: Package[] = []
   const queue = projects.flatMap((project, i) => (before[i].size > 0 ? [{ project, vulns: before[i] }] : []))
+  const total = queue.length
+  progress(`Found ${all.length} projects, ${total} with vulnerabilities. Trying updates on temporary copies...`)
   const worker = async () => {
     for (let job = queue.shift(); job; job = queue.shift()) {
       const { project, vulns } = job
@@ -224,7 +236,7 @@ export async function scanProjects(roots: string[]): Promise<{ packages: Package
         result = await tryUpdate(project)
       } catch (error) {
         const { stderr, message } = error as Error & { stderr?: string }
-        warnings.push(`Couldn't work out what updating ${project.label} would fix: ${(stderr?.trim() || message).split('\n')[0]}`)
+        warnings.push(`Couldn't work out what updating ${project.label} would fix: ${/ERESOLVE/.test(stderr ?? '') ? 'npm says its dependencies conflict with each other' : (stderr?.trim() || message).split('\n')[0]}`)
       }
       const after = result ? (await vulnsIn([result.deps.filter(isPublic)]))[0] : null
       packages.push({
@@ -240,10 +252,14 @@ export async function scanProjects(roots: string[]): Promise<{ packages: Package
         requested: true,
         usedBy: [],
         upgrade: result ? [`cd ${shellQuote(project.dir.replace(homedir(), '~'))}`, ...result.commands].join(' && ') : '',
-        notes: ['commit first and run your tests afterwards, because this updates every dependency within your version ranges'],
+        notes: [
+          'commit first and run your tests afterwards, because this updates every dependency within your version ranges',
+          ...(project.copies.length ? [`the same lockfile is in ${project.copies.join(', ')}, so repeat it there`] : []),
+        ],
       })
+      progress(`Tried ${packages.length} of ${total} projects`)
     }
   }
   await Promise.all(Array.from({ length: 3 }, worker))
-  return { packages, warnings, projects: projects.length }
+  return { packages, warnings, projects: all.length }
 }

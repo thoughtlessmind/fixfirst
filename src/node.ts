@@ -47,10 +47,14 @@ async function nodesOnPath(): Promise<{ execPath: string; version: string }[]> {
 }
 
 export async function scanNode(now: Date): Promise<{ packages: Package[] }> {
-  const [nodes, releases, schedule] = await Promise.all([
+  const [nodes, releases, schedule, ratings] = await Promise.all([
     nodesOnPath(),
     getJson<Release[]>('https://nodejs.org/dist/index.json'),
     getJson<Schedule>('https://raw.githubusercontent.com/nodejs/Release/main/schedule.json'),
+    // Node's own ratings, which can be lower than the vulnerability database's. Fine to go without.
+    getJson<Record<string, { cve: string[]; severity?: string }>>('https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json')
+      .then((all) => new Map(Object.values(all).flatMap((v) => v.cve.map((cve) => [cve, v.severity] as const))))
+      .catch(() => new Map<string, string | undefined>()),
   ])
   const copies = nodes.flatMap((node, i) => {
     if (node.execPath.includes('/Cellar/')) return [] // the Homebrew scan covers it
@@ -68,7 +72,7 @@ export async function scanNode(now: Date): Promise<{ packages: Package[] }> {
       name: c.command === 'active' ? 'Node.js' : `Node.js in ${home}`,
       from: c.version,
       to: c.to,
-      vulns: before[i].map((id) => ({ id, fixed: !after[i].includes(id) })),
+      vulns: before[i].map((id) => ({ id, severity: ratings.get(id.replace('BIT-node-', 'CVE-')), fixed: !after[i].includes(id) })),
       command: c.command,
       requested: true,
       usedBy: [],

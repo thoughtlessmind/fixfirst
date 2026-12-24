@@ -59,7 +59,7 @@ export type Fix = Omit<Package, 'vulns' | 'to'> & {
   devOnly: boolean
   daysKnown: number | null
 }
-export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; upgradeWontHelp: boolean }
+export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; /** the dependencies they are in */ in: string[]; upgradeWontHelp: boolean }
 
 const level = (s: Severity) => SEVERITIES.indexOf(s)
 
@@ -120,6 +120,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
       .filter((v) => !isWindowsOnly(v.title))
       .sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity) || Number(a.dev) - Number(b.dev))
     const maxSeverity = (vs: typeof vulns) => vs.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN')
+    const inside = (vs: typeof vulns) => [...new Set(vs.flatMap((v) => v.inside ?? []))]
     const cleared = vulns.filter((v) => v.fixed)
     const left = vulns.filter((v) => !v.fixed)
 
@@ -133,7 +134,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         exploitedIn: cleared[0].exploitedIn,
         fixes: cleared.map((v) => v.id),
         remaining: left.map((v) => v.id),
-        remainingIn: [...new Set(left.flatMap((v) => v.inside ?? []))],
+        remainingIn: inside(left),
         worst: cleared[0].title,
         devFixes: cleared.filter((v) => v.dev).length,
         devOnly: cleared[0].dev,
@@ -147,6 +148,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         severity: maxSeverity(left),
         exploitedIn: left[0].exploitedIn,
         ids: left.map((v) => v.id),
+        in: inside(left),
         upgradeWontHelp: to !== null && cleared.length === 0,
       })
     }

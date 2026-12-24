@@ -2,53 +2,105 @@
 
 Shows the few upgrades that fix real vulnerabilities on your Mac, most urgent first.
 
-It checks Homebrew packages, every Node.js on your PATH, and global npm packages including the
-dependencies bundled inside them. Give it a folder and it checks the npm and pnpm projects in it too.
-It groups vulnerabilities by upgrade, checks that the upgrade
-fixes them, and ranks what's left.
-
 ```bash
-node src/cli.ts          # top 5
-node src/cli.ts --all    # every fix
-node src/cli.ts ~/code   # also the npm and pnpm projects in ~/code
-node src/cli.ts --json   # everything, for scripts
+npx fixfirst              # this Mac
+npx fixfirst ~/code       # and the npm and pnpm projects in ~/code
 ```
 
-Needs Node 24, and Homebrew 7 for the Homebrew part. Run `brew update` first to compare against the newest versions.
+```text
+460 vulnerabilities in 22 places. Checked 1 project. 14 upgrades would help.
+
+1. ruby 4.0.7 → 4.0.10_1  [CRITICAL, EXPLOITED]
+   Fixes 2 vulnerabilities. Oldest has been public for 72 days
+   Worst: Integer Overflow or Wraparound in GitLab
+   Attackers have used this against: GitLab Community Edition and Enterprise Edition
+   Who runs it: your shell runs a different copy; this one is used by cocoapods
+   $ brew upgrade ruby
+
+2. ~/code/shop  [CRITICAL]
+   Fixes 83 vulnerabilities; 1 would remain in prismjs 1.27.0. Oldest has been public for 315 days
+   23 of these are only in development dependencies
+   $ cd ~/code/shop && pnpm update && pnpm update next@16.5.3
+```
+
+It never upgrades anything. You choose which commands to run.
+
+Needs macOS and Node 22 or newer. The Homebrew part needs Homebrew 7; run `brew update` first to
+compare against the newest versions.
+
+| Option | What it does |
+|---|---|
+| `--all` | Shows every fix, not just the top five |
+| `--json` | Prints everything as JSON |
+
+## What it checks
+
+- **Homebrew packages**, using `brew vulns`
+- **Node.js**: every copy on your PATH
+- **Global npm tools**, including the dependencies bundled inside them
+- **npm and pnpm projects** in the folders you give it
+- **AI skills and plugins** for Claude Code and Codex: which ones changed, and which have no known source
 
 ## How it ranks
 
-1. On [CISA's list](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) of vulnerabilities exploited in the wild
-2. Severity, scoring the CVSS v4 ratings that `brew vulns` shows as unknown. Known malicious npm packages count as critical
-3. Whether your shell runs this copy, or something you installed depends on it
+1. On [CISA's list](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) of vulnerabilities attackers have used
+2. Severity, including the CVSS v4 ratings that `brew vulns` shows as unknown. Known malicious npm
+   packages count as critical
+3. Whether you use it: your shell runs it, your project ships it, or something you installed needs it
 4. How long the vulnerability has been public
 
-An upgrade counts as a fix only if OSV.dev doesn't list the new version as affected. For Homebrew, OSV
-must also know of a fix. For npm, fixfirst has npm work out what the newest version would install, in a
-temporary folder and without running any package code.
+An upgrade only counts as a fix if [OSV.dev](https://osv.dev) doesn't list the new version as affected.
+For npm tools, it has npm work out what the new version would install. For projects, it runs the
+suggested commands on a temporary copy of your `package.json` and lockfile, and counts what's left.
 
-For a project, it runs the update commands it suggests on a temporary copy of your `package.json` and
-lockfile, and reports what they clear. Your project isn't touched.
+## What it can't tell you
 
-## Limits
+- **That you're safe.** It only knows about published vulnerabilities, and that data can be late or wrong.
+- **Whether you're really exposed.** A critical bug may be in code you never run, or only matter in a
+  setup you don't use. Read the advisory.
+- **Whether a skill is malicious.** It shows where skills came from and what changed, not whether their
+  instructions are safe. [Snyk Agent Scan](https://github.com/snyk/agent-scan) and
+  [Cisco skill-scanner](https://github.com/cisco-ai-defense/skill-scanner) try to check that.
+- **Anything about** Mac apps, Yarn or Bun projects, other languages, or Node copies that aren't on your PATH.
 
-- It never upgrades anything.
+It also has these limits:
+
+- Project updates stay within a major version. In npm workspaces, it can't move a version pinned in a
+  member package.
+- Local edits are spotted in skills, but not in Claude Code plugins, which don't record a fingerprint.
 - Vulnerabilities whose title says "on Windows" and no other system are counted but not ranked.
-- A vulnerability in a bundled dependency may not be reachable from the tool that bundles it.
-- It checks global packages only for the npm your shell runs.
-- Projects: no Yarn or Bun, and no split between development and production dependencies. It suggests
-  only updates within a major version. In npm workspaces it can't bump versions pinned in a member package.
-- It doesn't check apps (casks), or packages Homebrew can't match to a source repository.
-- "Not affected" is only as good as OSV's data, which can lag behind a new release.
 
 ## Privacy
 
-There is no telemetry. These services see what you have installed:
+There's no telemetry. These services see something about what you have installed:
 
-- **OSV.dev:** package names and versions, and the source repositories of Homebrew packages
-- **npm:** the names of global packages that have a vulnerability, and the dependencies of projects that do
+| Service | What it sees |
+|---|---|
+| OSV.dev | Package names and versions, and the source repositories of Homebrew packages |
+| npm | Names of global tools that have a vulnerability, and the dependencies of projects that do |
+| GitHub | Which public repositories your skills and plugins came from |
 
-Project names and code are never sent, nor are packages in a scope you've pointed at a private registry.
-Projects whose `.npmrc` sets a private default registry are skipped.
-Private packages on npmjs.com, or behind a private default registry, can't be told apart and are sent.
+Project names, paths, code and skill contents are never sent. Neither are packages in a scope you've
+pointed at a private registry, and projects whose `.npmrc` sets a private default registry are skipped.
+**Private packages on npmjs.com can't be told apart from public ones, so their names are sent.**
+
+If `GITHUB_TOKEN` or `GH_TOKEN` is set, it's used to ask GitHub whether repositories are archived. It
+goes only to GitHub.
+
 fixfirst also downloads public lists from CISA, nodejs.org and GitHub.
+
+## Safety
+
+Scanning doesn't run code from your projects, packages or skills. Package scripts are off, and a
+project's `.npmrc`, `.pnpmfile.cjs` and chosen package manager version are ignored.
+
+## Contributing
+
+```bash
+npm ci
+npm start -- ~/code
+npm test && npm run typecheck
+```
+
+[MIT licence](LICENSE). CVSS v4 scoring is from [FIRST](https://github.com/FIRSTdotorg/cvss-v4-calculator)
+(BSD-2-Clause, in `vendor/`).

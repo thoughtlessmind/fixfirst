@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test'
 import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
 import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
-import { findProjects, readNpmLock, readPnpmLock, safeBump } from '../src/projects.ts'
+import { findProjects, mergeCopies, readNpmLock, readPnpmLock, safeBump } from '../src/projects.ts'
 import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
 import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
@@ -246,6 +246,9 @@ test('findProjects trusts packageManager, skips node_modules, and keeps private 
   const { projects, warnings } = findProjects(root)
   assert.deepEqual(projects.map((p) => [p.dir.split('/').at(-1), p.manager, p.deps.map((d) => d.name)]).sort(), [['both', 'pnpm', []], ['scoped', 'npm', ['a']]])
   assert.equal(warnings.length, 3)
+  const [scoped] = projects.filter((p) => p.manager === 'npm')
+  const merged = mergeCopies([...projects, { ...scoped, label: 'clone' }])
+  assert.deepEqual(merged.map((p) => p.copies), projects.map((p) => (p === scoped ? ['clone'] : [])))
 })
 
 test('treeHash matches git', (t) => {
@@ -294,16 +297,17 @@ test('reviewSkills covers every kind of result', () => {
   const source = (state: Source['state'], trees: Record<string, string> = {}): Source => ({ state, head: 'c2', trees: new Map([['HEAD', new Map(Object.entries(trees))]]) })
   const review = reviewSkills(
     [
-      skill('same'), skill('newer'), skill('removed'), skill('edited', { localHash: 'h9' }), skill('mine', { repo: undefined }),
+      skill('same'), skill('newer'), skill('tagged', { repo: 'o/tags', ref: 'v1', commit: undefined }), skill('removed'), skill('edited', { localHash: 'h9' }), skill('mine', { repo: undefined }),
       skill('deleted', { repo: 'o/gone' }), skill('old', { repo: 'o/archived' }), skill('limited', { repo: 'o/limited' }),
       plugin('moved'), plugin('pinned', { pinned: 'c1' }), plugin('blocked', { commit: 'c2', blocked: 'bad' }),
     ],
     new Map([
       ['o/ok', source('ok', { 'skills/same': 'h1', 'skills/newer': 'h2', 'skills/edited': 'h1' })],
+      ['o/tags', { state: 'ok', trees: new Map([['v1', new Map([['skills/tagged', 'h1']])], ['HEAD', new Map([['skills/tagged', 'h2']])]]) }],
       ['o/gone', source('gone')], ['o/archived', source('archived', { 'skills/old': 'h1' })], ['o/limited', source('unchecked')],
     ]),
   )
-  assert.deepEqual(review.newer, [{ repo: 'o/ok', names: ['newer', 'moved'], link: 'https://github.com/o/ok/compare/c1...HEAD' }])
+  assert.deepEqual(review.newer, [{ repo: 'o/ok', names: ['newer', 'moved'], link: 'https://github.com/o/ok/compare/c1...HEAD' }, { repo: 'o/tags', names: ['tagged'], link: 'https://github.com/o/tags/compare/v1...HEAD' }])
   assert.deepEqual(review.gone.map((g) => g.names), [['removed'], ['deleted'], ['old']])
   assert.deepEqual([review.edited, review.unknown, review.unchecked, review.blocked], [['edited'], ['mine'], ['limited'], [{ name: 'blocked', reason: 'bad' }]])
 })

@@ -32,23 +32,26 @@ const clean = (s: string) => stripVTControlCharacters(s).replace(/[\x00-\x1f\x7f
 type Source = { projects?: number; packages: Package[]; records?: Map<string, OsvRecord>; notScanned?: string[]; warnings?: string[] }
 
 async function scan(folders: string[], now: Date) {
+  const progress = (text: string) => process.stderr.isTTY && console.error(text)
   const warnings: string[] = []
   const source = (name: string, work: Promise<Source>) =>
-    work.catch((error: Error): Source => {
-      warnings.push(`${name} was NOT checked: ${error.message}`)
-      return { packages: [] }
-    })
+    work
+      .catch((error: Error): Source => {
+        warnings.push(`${name} was NOT checked: ${error.message}`)
+        return { packages: [] }
+      })
+      .finally(() => progress(`Finished: ${name}`))
   const [brew, node, npm, projects, skills, exploited] = await Promise.all([
     source('Homebrew', scanBrew()),
     source('Node.js', scanNode(now)),
     source('Global npm packages', scanNpm()),
-    source('Your projects', scanProjects(folders)),
+    source('Your projects', scanProjects(folders, folders.length ? progress : undefined)),
     scanSkills().catch((error: Error) => {
       warnings.push(`AI skills were NOT checked: ${error.message}`)
       return null
     }),
     getJson<{ vulnerabilities: { cveID: string; vendorProject: string; product: string }[] }>(KEV)
-      .then((kev) => new Map(kev.vulnerabilities.map((v) => [v.cveID, `${v.vendorProject} ${v.product}`])))
+      .then((kev) => new Map(kev.vulnerabilities.map((v) => [v.cveID, v.vendorProject === v.product ? v.product : `${v.vendorProject} ${v.product}`])))
       .catch(() => {
         warnings.push("Couldn't load CISA's known-exploited list, so nothing is marked as exploited.")
         return new Map<string, string>()
@@ -71,6 +74,8 @@ async function scan(folders: string[], now: Date) {
   }
 }
 
+const inSome = (names: string[]) => (names.length ? ` in ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}` : '')
+
 function whoRunsIt(f: Fix): string {
   const by = f.usedBy.length ? `used by ${f.usedBy.slice(0, 3).join(', ')}${f.usedBy.length > 3 ? ` and ${f.usedBy.length - 3} more` : ''}` : ''
   if (f.command === 'active') return ['your shell runs this copy', by].filter(Boolean).join('; ')
@@ -81,7 +86,7 @@ function whoRunsIt(f: Fix): string {
 function show(f: Fix, i: number): string {
   return [
     `${i + 1}. ${f.name}${f.project ? '' : ` ${f.from} → ${f.to}`}  [${f.severity}${f.exploitedIn ? ', EXPLOITED' : ''}]`,
-    `   Fixes ${plural(f.fixes.length, 'vulnerability', 'vulnerabilities')}${f.remaining.length ? `; ${f.remaining.length} would remain${f.remainingIn.length ? ` in ${f.remainingIn.slice(0, 3).join(', ')}${f.remainingIn.length > 3 ? ` and ${f.remainingIn.length - 3} more` : ''}` : ''}` : ''}` +
+    `   Fixes ${plural(f.fixes.length, 'vulnerability', 'vulnerabilities')}${f.remaining.length ? `; ${f.remaining.length} would remain${inSome(f.remainingIn)}` : ''}` +
       (f.daysKnown === null ? '' : `. Oldest has been public for ${plural(f.daysKnown, 'day')}`),
     f.worst && `   Worst: ${clean(f.worst)}`,
     f.devFixes > 0 && `   ${f.devFixes === f.fixes.length ? 'All' : f.devFixes} of these are only in development dependencies`,
@@ -118,7 +123,7 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' } } })
   if (values.help) return console.log(HELP)
 
-  if (process.stderr.isTTY) console.error('Scanning, about a minute, or longer with many projects...')
+  if (process.stderr.isTTY) console.error('Scanning. This takes about a minute, or longer with many projects.')
   const result = await scan(positionals, new Date())
   if (values.json) return console.log(JSON.stringify(result, null, 2))
 
@@ -133,9 +138,9 @@ async function main() {
 
   const useless = unfixed.filter((u) => u.upgradeWontHelp)
   const waiting = unfixed.filter((u) => !u.upgradeWontHelp && !fixes.some((f) => f.name === u.name))
-  const list = (us: typeof unfixed) => us.map((u) => `${u.name} (${u.exploitedIn ? 'EXPLOITED, ' : ''}${u.severity.toLowerCase()})`).join(', ')
+  const list = (us: typeof unfixed) => us.map((u) => `${u.name} (${u.exploitedIn ? 'EXPLOITED, ' : ''}${u.severity.toLowerCase()}${inSome(u.in)})`).join(', ')
   if (useless.length) console.log(`Upgrade exists, but no confirmed security fix in it: ${list(useless)}`)
-  if (waiting.length) console.log(`No fix found: ${list(waiting)}`)
+  if (waiting.length) console.log(`No fix found, or only in a major upgrade: ${list(waiting)}`)
   if (windowsOnly.length) console.log(`Ignored: ${plural(windowsOnly.length, 'Windows-only vulnerability', 'Windows-only vulnerabilities')}`)
   console.log(`Not checked: ${notScanned.length ? `${plural(notScanned.length, 'package')} with no public source to match, ` : ''}apps, ${positionals.length ? '' : 'your projects (give it a folder), '}and Node copies that aren't on your PATH`)
 }
