@@ -175,7 +175,7 @@ features.
 | High severity, but the vulnerable code is never used | Say so in the README. v0.1 can't detect it |
 | OSV data is late or wrong | Say what the result is based on. Never print "you're safe" |
 | People read "no skill problems" as "my skills are safe" | Every run says contents weren't checked |
-| GitHub limits requests from people who aren't signed in | One request per repository. If the limit is hit, say which skills weren't checked |
+| GitHub limits requests from people who aren't signed in | Changes are checked with git, which that limit doesn't apply to. Only the "archived" check uses it, one request per repository; if the limit is hit, the output says so |
 | An existing tool adds ranking | Keep v0.1 small, and check rivals again before v0.2 |
 | A suggested update breaks a project | Tell people to commit first and run their tests |
 
