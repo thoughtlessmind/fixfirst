@@ -7,8 +7,9 @@ export type Yaml = string | number | boolean | null | Yaml[] | { [key: string]: 
 export function parseYaml(text: string): Yaml {
   const unsupported = (what: string) => new Error(`its pnpm-workspace.yaml has something fixfirst can't read: ${what.trim().slice(0, 60)}`)
   const lines = text.replace(/^\ufeff/, '').split(/\r?\n/).map(withoutComment).filter((line) => line.trim())
+  if (lines.length > 5000) throw unsupported('more than 5,000 lines')
   if (/^--- *$/.test(lines[0] ?? '')) lines.shift()
-  for (const line of lines) if (/[^\x20-\x7e\xa0-\u2027\u202a-\uffff]|\u0085|\\|^(---|\.\.\.|%)/.test(line)) throw unsupported(line)
+  for (const line of lines) if (line.length > 2000 || /[^\x20-\x7e\xa0-\u2027\u202a-\uffff]|\u0085|\\|^(---|\.\.\.|%)/.test(line)) throw unsupported(line)
 
   const indentOf = (line: string) => line.length - line.trimStart().length
   const isItem = (line: string) => /^ *-( |$)/.test(line)
@@ -61,6 +62,7 @@ export function parseYaml(text: string): Yaml {
     if (/^[[{]/.test(rest)) {
       const count = (s: string, chars: RegExp) => s.match(chars)?.length ?? 0
       while (count(rest, /[[{]/g) > count(rest, /[\]}]/g) && lines.length) rest += ` ${lines.shift()!.trim()}`
+      if (rest.length > 10_000) throw unsupported(rest)
       return value(rest)
     }
     if (rest) return value(rest)
@@ -104,11 +106,13 @@ export function toYaml(value: Yaml, indent = ''): string {
 
 function withoutComment(line: string): string {
   let quote = ''
-  for (const [i, c] of [...line].entries()) {
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    const before = line[i - 1] ?? ' '
     if (quote) quote = c === quote ? '' : quote
     // A quote only opens a string at the start of a value.
-    else if ((c === '"' || c === "'") && /(^|[\s[{,])$/.test([...line].slice(0, i).join(''))) quote = c
-    else if (c === '#' && /(^|\s)$/.test([...line].slice(0, i).join(''))) return [...line].slice(0, i).join('').trimEnd()
+    else if ((c === '"' || c === "'") && /[\s[{,]/.test(before)) quote = c
+    else if (c === '#' && /\s/.test(before)) return line.slice(0, i).trimEnd()
   }
   return line.trimEnd()
 }

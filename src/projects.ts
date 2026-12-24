@@ -91,7 +91,7 @@ function walkPnpm(importers: string, snapshots: string): { shipped: Set<string> 
 }
 
 /** Newer pnpm versions put a second document, about pnpm itself, before the project's own. */
-const projectPart = (lock: string) => lock.replace(/\r\n?/g, '\n').split(/^--- *$/m).at(-1)!
+const projectPart = (lock: string) => lock.replace(/\r\n?/g, '\n').replace(/^[ \t]*#.*\n?/gm, '').split(/^---(?:[ \t].*)?$/m).at(-1)!
 
 /** Public packages in a pnpm-lock.yaml, from its `packages:` section, and the names of the rest. */
 export function readPnpmLock(text: string): Lock {
@@ -127,7 +127,7 @@ export function projectScopes(npmrc: string, workspace: string): string[] | null
     if (/^@[^@/:\s]+$/.test(scope)) scopes.push(`${scope}/`)
     else isPrivate = true
   }
-  for (const [, key, url] of npmrc.matchAll(/^\s*["']?(@[^:\s"']+:registry|registry)["']?\s*=\s*["']?([^\s"']*)/gm)) add(key.split(':')[0], url)
+  for (const [, key, url] of npmrc.matchAll(/^[^\S\r\n]*["']?(@[^:\s"']+:registry|registry)["']?[^\S\r\n]*=[^\S\r\n]*["']?([^\s"']*)/gm)) add(key.split(':')[0], url)
 
   let settings: Yaml
   try {
@@ -150,10 +150,17 @@ export function projectScopes(npmrc: string, workspace: string): string[] | null
 /** Settings also apply from folders above, such as a workspace's root. Your home folder's are npm's to report. */
 function scopesFor(dir: string): string[] | null {
   // Follows links: a linked .npmrc still counts.
-  const read = (path: string) => (statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path, 'utf8') : '')
+  const read = (path: string) => {
+    const stats = statSync(path, { throwIfNoEntry: false })
+    if (!stats?.isFile()) return ''
+    if (stats.size > 100_000) throw new Error(`${tilde(path)} is too big to be a settings file`)
+    return readFileSync(path, 'utf8')
+  }
   const all: string[] = []
-  for (let at = dir; ; at = dirname(at)) {
-    if (at === homedir() && at !== dir) return all
+  // npm and pnpm go by the real folder, not the link you came through.
+  const [start, home] = [realpathSync(dir), realpathSync(homedir())]
+  for (let at = start; ; at = dirname(at)) {
+    if (at === home && at !== start) return all
     const scopes = projectScopes(read(join(at, '.npmrc')), read(join(at, 'pnpm-workspace.yaml')))
     if (!scopes) return null
     all.push(...scopes)
@@ -283,8 +290,12 @@ function refuseOutside(specs: string[], folder?: string) {
   if (outside) throw new Error(`it depends on ${outside}, which isn't in the npm registry`)
 }
 
-/** Patterns that could reach out of the copy, including ones like ".{.,x}" that only turn into ".." later. */
-const isUnsafePattern = (pattern: string) => /^!?[/~]|\.\.|\\/.test(pattern) || (/[{([]/.test(pattern) && pattern.includes('.'))
+/** Patterns that could reach out of the copy, including ones like ".{.,x}" or "{/x,y}" that only do so once expanded. */
+function isUnsafePattern(pattern: string): boolean {
+  if (/^!?[/~]|\.\.|\\/.test(pattern)) return true
+  if (/^![^!(]/.test(pattern)) return false // only leaves folders out
+  return /[{([,|][/~,|})\]]/.test(pattern) || pattern.split('/').some((part) => part.includes('.') && /[{}()[\],|]/.test(part))
+}
 
 /** A pnpm-workspace.yaml with only the settings that pick versions, written out again from what we read. */
 export function safeWorkspace(text: string): string {

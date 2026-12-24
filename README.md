@@ -85,7 +85,9 @@ It also has these limits:
   member package.
 - It won't try updates for projects with dependencies from git, web addresses or a private registry. It
   still lists their vulnerabilities.
-- If a `pnpm-workspace.yaml` uses YAML features such as anchors or escapes, no update is tried.
+- If a `pnpm-workspace.yaml` uses YAML features such as anchors or escapes, no update is tried, and the
+  project may not be checked at all.
+- If a pnpm project sets its Node version with `devEngines.runtime`, no update is tried.
 - Projects need a lockfile: `package-lock.json`, or `pnpm-lock.yaml` from pnpm 9 or newer.
 - Local edits are spotted in skills, but not in Claude Code plugins, which don't record a fingerprint.
 - Vulnerabilities whose title says "on Windows" and no other system are counted but not ranked.

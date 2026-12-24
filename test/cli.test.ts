@@ -299,3 +299,13 @@ test('an unreadable lockfile or missing advisory details make the run incomplete
   assert.equal(empty.status, 1)
   assert.equal(run([join(root, 'app')], { osv: { 'bad@1.0.0': ['GONE-1'] } }).status, 1)
 })
+
+test('a private scope above the real folder counts when you pass a link to it', (t) => {
+  const { root, file, pnpmProject, run, read } = setup(t)
+  pnpmProject('ws/app', { 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n\npackages:\n\n  '@other/x@1.0.0':\n    resolution: {integrity: x}\n\n  bad@1.0.0:\n    resolution: {integrity: x}\n" })
+  file('ws/.npmrc', '@other:registry=https://npm.other.example/\n')
+  symlinkSync(join(root, 'ws/app'), join(root, 'link'))
+  assert.match(run([join(root, 'link')]).stdout, /1 package was NOT checked/)
+  assert.match(read('web.log'), /"bad"/)
+  assert.doesNotMatch(read('web.log'), /@other/)
+})

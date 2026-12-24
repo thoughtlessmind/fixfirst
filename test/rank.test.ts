@@ -425,3 +425,23 @@ test('a lockfile that hides packages is not an empty one', () => {
   assert.deepEqual(readNpmLock(JSON.stringify(npm)).skipped, ['a', 'b'])
   assert.throws(() => readNpmLock('{"packages":{},"dependencies":{"a":{}}}'), /old npm 6/)
 })
+
+test('comments in a pnpm lockfile hide nothing', () => {
+  const entry = (name: string) => `  ${name}@1.0.0:\n    resolution: {integrity: x}\n`
+  const lock = `lockfileVersion: '9.0'\n\npackages:\n\n${entry('a')}\n# note\n${entry('b')}  # note\n${entry('c')}`
+  assert.deepEqual(readPnpmLock(lock).deps.map((d) => d.name), ['a', 'b', 'c'])
+  assert.deepEqual(readPnpmLock(`lockfileVersion: '9.0'\n\npackages:\n\n${entry('pnpm')}--- # project\n${lock}`).deps.map((d) => d.name), ['a', 'b', 'c'])
+})
+
+test('workspace patterns may use brackets, but not to get out of the project', () => {
+  const read = (pattern: string) => safeWorkspace(`packages: ['${pattern}']\n`)
+  for (const fine of ['./apps/{web,api}', '!packages/**/{dist,.cache}/**', 'packages/*', '@scope/!(old)', 'a.b/*']) assert.doesNotThrow(() => read(fine), fine)
+  for (const bad of ['{/x,y}', '{,a}/x', '@(|a)/x', '[/]x', '.{.,x}/y', '{a/.,x}.', '.@(.)/x', '!(a.)/x', '~/x', '!../x', '{a,~/x}']) assert.throws(() => read(bad), /outside the project/, bad)
+})
+
+test('a hostile settings file cannot stall the scan', () => {
+  const start = performance.now()
+  for (const text of ['x#'.repeat(50_000), `a${' '.repeat(90_000)}b`, `a: [\n${'[\n'.repeat(45_000)}`, `a: ${"'".repeat(90_000)}`]) assert.throws(() => parseYaml(text), /can't read/)
+  projectScopes('\n'.repeat(100_000), '')
+  assert.ok(performance.now() - start < 2000, `took ${performance.now() - start} ms`)
+})
