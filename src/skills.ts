@@ -1,11 +1,8 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { promisify } from 'node:util'
-
-const run = promisify(execFile)
+import { delimiter, join } from 'node:path'
+import { run, safeEnv } from './run.ts'
 
 export type Skill = {
   name: string
@@ -179,7 +176,7 @@ export function reviewSkills(skills: Skill[], sources: Map<string, Source>): Rev
       continue
     }
     if (source.state !== 'ok') {
-      const why = source.state === 'gone' ? 'deleted, or now private' : 'archived, so it gets no more fixes'
+      const why = source.state === 'gone' ? "Couldn't be checked, because the repository is private or deleted" : 'No longer maintained, because the repository is archived'
       add(gone, s.repo, { repo: s.repo, names: [s.name], link: url, why })
       if (source.state === 'gone') continue
     }
@@ -199,7 +196,7 @@ export function reviewSkills(skills: Skill[], sources: Map<string, Source>): Rev
           to = 'HEAD'
         }
       } else {
-        add(gone, `${s.repo}/removed`, { repo: s.repo, names: [s.name], link: url, why: 'the repository no longer has it' })
+        add(gone, `${s.repo}/removed`, { repo: s.repo, names: [s.name], link: url, why: 'No longer in the repository it came from' })
         continue
       }
     }
@@ -234,8 +231,7 @@ async function lookUp(repo: string, skills: Skill[]): Promise<Source> {
   const temp = mkdtempSync(join(tmpdir(), 'fixfirst-'))
   const git = async (...args: string[]) => {
     // No password prompts, and none of the user's own git settings or hooks.
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
-    return (await run('git', args, { cwd: temp, env, timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })).stdout
+    return run('git', args, { cwd: temp, env: { GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } })
   }
   try {
     const archived = isArchived(repo)
@@ -265,7 +261,10 @@ async function lookUp(repo: string, skills: Skill[]): Promise<Source> {
 export async function scanSkills(): Promise<Review> {
   const skills = findSkills(homedir())
   const byRepo = Map.groupBy(skills.filter((s) => s.repo), (s) => s.repo!)
-  const queue = [...byRepo]
+  // Without Apple's developer tools, /usr/bin/git only opens a window asking to install them.
+  const firstGit = safeEnv(process.env).PATH!.split(delimiter).map((dir) => join(dir, 'git')).find((path) => existsSync(path))
+  const hasGit = firstGit && (firstGit !== '/usr/bin/git' || (await run('/usr/bin/xcode-select', ['-p']).then(() => true, () => false)))
+  const queue = hasGit ? [...byRepo] : []
   const sources = new Map<string, Source>()
   const worker = async () => {
     for (let job = queue.pop(); job; job = queue.pop()) sources.set(job[0], await lookUp(...job))

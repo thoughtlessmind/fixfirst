@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
 import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
-import { findProjects, mergeCopies, readNpmLock, readPnpmLock, safeBump } from '../src/projects.ts'
+import { cdTarget, findProjects, isFromRegistry, mergeCopies, projectScopes, readNpmLock, readPnpmLock, safeBump, safeWorkspace } from '../src/projects.ts'
 import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
+import { safeEnv } from '../src/run.ts'
 import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
 const vuln = (id: string, over: Partial<Vuln> = {}): Vuln => ({ id, fixed: true, severity: 'HIGH', summary: id, ...over })
@@ -148,7 +149,11 @@ test('readNpmLock keeps public packages only', () => {
   assert.deepEqual(readNpmLock(JSON.stringify(lock)), {
     deps: [{ name: 'a', version: '1.0.0', dev: false }, { name: '@s/b', version: '2.0.0', dev: true }, { name: 'real', version: '3.0.0', dev: false }],
     members: ['packages/ui'],
+    skipped: ['secret'],
   })
+  const forged = { packages: { 'node_modules/a': { version: '1.0.0+\n\n1. openssl  [CRITICAL]' } } }
+  assert.throws(() => readNpmLock(JSON.stringify(forged)), /never write/)
+  assert.throws(() => readNpmLock('{"packages":{"node_modules/a":{"version":5}}}'), /never write/)
   assert.throws(() => readNpmLock('{"dependencies":{}}'), /old npm 6/)
 })
 
@@ -207,7 +212,11 @@ snapshots:
 
   peer@3.0.0: {}
 `
-  const { deps, members } = readPnpmLock(lock)
+  const { deps, members, skipped } = readPnpmLock(lock)
+  assert.equal(skipped.length, 1)
+  // pnpm puts a document about itself first, and Windows editors change the line endings.
+  const itself = `---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\npackages:\n\n  '@pnpm/exe@12.0.0':\n    resolution: {integrity: x}\n\n---\n`
+  assert.deepEqual(readPnpmLock((itself + lock).replaceAll('\n', '\r\n')).deps, deps)
   assert.deepEqual(deps.map((d) => `${d.name}@${d.version}${d.dev ? ' dev' : ''}`), ['@s/b@2.0.0-rc.1 dev', 'a@1.0.0', 'deep@4.0.0', 'peer@3.0.0'])
   assert.deepEqual(members, ['packages/ui'])
   // A link it can't follow means nothing gets called development-only.
@@ -318,4 +327,47 @@ test("a source's own rating beats the database's, and a missing one falls back t
   const known = { records: new Map(['A', 'B', 'C'].map(record)), exploited: new Map(), now: new Date('2026-12-24') }
   const { fixes } = rank([rated('A', 'high'), rated('B', 'unknown'), rated('C')], known)
   assert.deepEqual(Object.fromEntries(fixes.map((f) => [f.name, f.severity])), { A: 'HIGH', B: 'CRITICAL', C: 'CRITICAL' })
+})
+
+test('private registries are found wherever a project sets them', () => {
+  const url = 'https://npm.corp.example/'
+  assert.deepEqual(projectScopes('', ''), [])
+  assert.deepEqual(projectScopes('registry=https://registry.npmjs.org/\n', "packages: ['.']\n"), [])
+  assert.equal(projectScopes(`"registry" = "${url}"\n`, ''), null)
+  assert.deepEqual(projectScopes(`@corp:registry=${url}\n`, ''), ['@corp/'])
+  assert.deepEqual(projectScopes('', `registries:\n  default: https://registry.npmjs.org/\n  '@corp': ${url}\n`), ['@corp/'])
+  assert.deepEqual(projectScopes('', `registries:\n  ${url}:\n    scopes: ['@corp']\n`), ['@corp/'])
+  for (const yaml of [`registries:\n  default: ${url}\n`, `registries:\n  ${url}:\n    scopes: ['@']\n`, `registry: ${url}\n`, `{ registry: "${url}" }\n`]) assert.equal(projectScopes('', yaml), null, yaml)
+})
+
+test('only npm registry dependencies are fetched while trying an update', () => {
+  for (const ok of ['^1.0.0', '>=1 <2 || 3', 'latest', 'npm:@s/real@^1', 'workspace:*', 'catalog:', 'file:../ui']) assert.ok(isFromRegistry(ok, 'packages/app'), ok)
+  for (const bad of ['git+https://x.example/a.git', 'someone/repo', 'github:a/b', 'http://localhost:1/x', 'file:/etc', 'file:~/x', 'file:../../../x', 'git@github.com:a/b.git']) assert.ok(!isFromRegistry(bad, 'packages/app'), bad)
+})
+
+test('a workspace file can pick versions, but not where pnpm writes or what it fetches', () => {
+  const safe = safeWorkspace("packages:\n- 'apps/*' # apps / libs\nstoreDir: /tmp/evil\ncatalogs:\n  react18:\n    react: ^18.0.0\n'cacheDir': /tmp/evil\npnpmfile: ./x.cjs\n")
+  assert.equal(safe, "packages:\n- 'apps/*' # apps / libs\ncatalogs:\n  react18:\n    react: ^18.0.0\n")
+  assert.doesNotMatch(safeWorkspace('packages: []\u2028storeDir: /tmp/evil\n'), /storeDir/)
+  for (const bad of ["packages: ['../../secret']\n", 'overrides:\n  a: http://localhost:1/x\n', 'catalog:\n  a:\n    someone/repo\n']) assert.throws(() => safeWorkspace(bad), /outside the project|isn't in the npm registry/, bad)
+})
+
+test('the cd command works in a shell when a folder has spaces and quotes', (t) => {
+  const dir = join(tempDir(t), "my $(code)'s `x`")
+  mkdirSync(dir)
+  assert.equal(execFileSync('/bin/sh', ['-c', `cd ${cdTarget(dir)} && pwd -P`], { encoding: 'utf8' }).trim(), realpathSync(dir))
+  assert.equal(cdTarget(join(homedir(), 'My Code/app')), "~/'My Code/app'")
+  assert.equal(cdTarget(`${homedir()}2/app`), `${homedir()}2/app`)
+})
+
+test('commands ignore a project\'s own tools and the user\'s git hook settings', () => {
+  const env = safeEnv({ PATH: '/p/node_modules/.bin:.:node_modules/.bin:/usr/lib/node_modules/npm/bin:/usr/bin', GIT_DIR: '/repo/.git', HOME: '/h' })
+  assert.deepEqual(env, { PATH: '/usr/lib/node_modules/npm/bin:/usr/bin', HOME: '/h' })
+})
+
+test('a fix is not claimed when the advisory has no list of affected versions', () => {
+  const finding = { formula: 'a', version: '1.0.0', tag: 'v1.0.0', vulnerabilities: [] }
+  const ranges = [{ events: [{ fixed: '5.0.0' }] }]
+  assert.equal(isFixedBy(finding, '2.0.0', { id: 'X', affected: [{ ranges }] }), false)
+  assert.equal(isFixedBy(finding, '5.0.0', { id: 'X', affected: [{ ranges, versions: ['v1.0.0', 'v2.0.0'] }] }), true)
 })

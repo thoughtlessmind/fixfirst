@@ -42,6 +42,10 @@ compare against the newest versions.
 |---|---|
 | `--all` | Shows every fix, not just the top five |
 | `--json` | Prints everything as JSON |
+| `--version`, `--help` | Shows the version or the help |
+
+It exits with 1 when part of the scan failed, for example with no internet. Finding vulnerabilities
+is not a failure, so that alone exits with 0.
 
 ## What it checks
 
@@ -61,7 +65,9 @@ compare against the newest versions.
 
 An upgrade only counts as a fix if [OSV.dev](https://osv.dev) doesn't list the new version as affected.
 For npm tools, it has npm work out what the new version would install. For projects, it runs the
-suggested commands on a temporary copy of your `package.json` and lockfile, and counts what's left.
+suggested commands on a temporary copy of your `package.json` and lockfile, and counts what's left. If
+an upgrade brings in new vulnerabilities, it says so, and it never suggests one that OSV.dev lists as
+malicious. For Homebrew packages, it can't see new ones.
 
 ## What it can't tell you
 
@@ -77,6 +83,9 @@ It also has these limits:
 
 - Project updates stay within a major version. In npm workspaces, it can't move a version pinned in a
   member package.
+- It won't try updates for projects with dependencies from git, web addresses or a private registry. It
+  still lists their vulnerabilities.
+- Projects need a lockfile: `package-lock.json`, or `pnpm-lock.yaml` from pnpm 9 or newer.
 - Local edits are spotted in skills, but not in Claude Code plugins, which don't record a fingerprint.
 - Vulnerabilities whose title says "on Windows" and no other system are counted but not ranked.
 
@@ -91,7 +100,8 @@ There's no telemetry. These services see something about what you have installed
 | GitHub | Which public repositories your skills and plugins came from |
 
 Project names, paths, code and skill contents are never sent. Neither are packages in a scope you've
-pointed at a private registry, and projects whose `.npmrc` sets a private default registry are skipped.
+pointed at a private registry. If your default registry is private, npm packages and projects aren't
+checked at all, because their names can't be told apart. The same goes for one project's own settings.
 **Private packages on npmjs.com can't be told apart from public ones, so their names are sent.**
 
 If `GITHUB_TOKEN` or `GH_TOKEN` is set, it's used to ask GitHub whether repositories are archived. It
@@ -101,8 +111,12 @@ fixfirst also downloads public lists from CISA, nodejs.org and GitHub.
 
 ## Safety
 
-Scanning doesn't run code from your projects, packages or skills. Package scripts are off, and a
-project's `.npmrc`, `.pnpmfile.cjs` and chosen package manager version are ignored.
+Scanning doesn't run code from your projects, packages or skills. Package scripts and git dependencies
+are off, and a project's `.npmrc`, `.pnpmfile.cjs`, chosen package manager version and own copies of
+`npm` or `brew` are ignored.
+
+Start it from your home folder, not from inside a project you don't trust. `npx` itself reads the
+project it's started in, before fixfirst gets a say.
 
 ## Contributing
 

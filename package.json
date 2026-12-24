@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/cli.ts",
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
-    "test": "node --test",
+    "test": "node --test 'test/*.test.ts'",
     "typecheck": "tsc",
     "prepack": "npm run build"
   },

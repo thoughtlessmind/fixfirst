@@ -1,12 +1,9 @@
-import { execFile } from 'node:child_process'
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { promisify } from 'node:util'
 import { getJson, vulnIds, type Query } from './osv.ts'
 import type { Package, Vuln } from './rank.ts'
-
-const run = promisify(execFile)
+import { isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
 
 type Release = { version: string; lts: string | false }
 type Schedule = Record<string, { end: string }>
@@ -31,23 +28,24 @@ export function nodeUpgrade(execPath: string, from: string, to: string): string 
 }
 
 /** Every different Node your PATH leads to; the first is the one your shell runs. */
-async function nodesOnPath(): Promise<{ execPath: string; version: string }[]> {
+async function nodesOnPath(): Promise<{ nodes: { execPath: string; version: string }[]; warnings: string[] }> {
   const dirs = (process.env.PATH ?? '').split(delimiter).filter((dir) => dir && existsSync(join(dir, 'node')))
   const found = await Promise.all(
     // Ask each one, because version managers put a shim on PATH instead of Node itself.
     dirs.map((dir) =>
       run(join(dir, 'node'), ['-p', 'process.execPath + "\\n" + process.versions.node'], { timeout: 10_000 }).then(
-        ({ stdout }) => stdout.trim().split('\n'),
+        (stdout) => stdout.trim().split('\n'),
         () => null,
       ),
     ),
   )
   const unique = new Map(found.flatMap((f) => (f ? [[f[0], { execPath: f[0], version: f[1] }] as const] : [])))
-  return [...unique.values()]
+  const warnings = dirs.filter((_, i) => !found[i]).map((dir) => `${tilde(join(dir, 'node'))} was NOT checked: it doesn't run`)
+  return { nodes: [...unique.values()], warnings }
 }
 
-export async function scanNode(now: Date): Promise<{ packages: Package[] }> {
-  const [nodes, releases, schedule, ratings] = await Promise.all([
+export async function scanNode(now: Date): Promise<{ packages: Package[]; warnings: string[] }> {
+  const [{ nodes, warnings }, releases, schedule, ratings] = await Promise.all([
     nodesOnPath(),
     getJson<Release[]>('https://nodejs.org/dist/index.json'),
     getJson<Schedule>('https://raw.githubusercontent.com/nodejs/Release/main/schedule.json'),
@@ -66,25 +64,30 @@ export async function scanNode(now: Date): Promise<{ packages: Package[] }> {
     vulnIds(copies.map((c) => query(c.to ?? c.version))),
   ])
   const packages = copies.map((c, i): Package => {
-    const home = dirname(dirname(c.execPath)).replace(homedir(), '~')
+    const home = tilde(dirname(dirname(c.execPath)))
     const upgrade = c.to ? nodeUpgrade(c.execPath, c.version, c.to) : ''
     return {
       name: c.command === 'active' ? 'Node.js' : `Node.js in ${home}`,
       from: c.version,
       to: c.to,
       vulns: before[i].map((id) => ({ id, severity: ratings.get(id.replace('BIT-node-', 'CVE-')), fixed: !after[i].includes(id) })),
+      adds: after[i].filter((id) => !before[i].includes(id)).map((id) => ({ id, severity: ratings.get(id.replace('BIT-node-', 'CVE-')) })),
       command: c.command,
       requested: true,
       usedBy: [],
       upgrade,
       notes: [
-        ...(upgrade ? [] : [`update it with whatever installed it in ${home}`]),
+        ...(upgrade ? [`afterwards, switch to ${c.to}; ${c.version} stays installed until you remove it`] : [`update it with whatever installed it in ${home}`]),
         ...(c.command === 'active' && !upgrade.startsWith('nvm') ? ['your global npm packages stay with the old Node, so reinstall them on the new one'] : []),
       ],
     }
   })
-  return { packages }
+  return { packages, warnings }
 }
+
+/** Names and versions npm would accept. Anything else is a broken file, or an attempt to fake our output. */
+export const isPackage = (name: unknown, version: unknown) =>
+  typeof name === 'string' && typeof version === 'string' && /^(@[\w.~-]+\/)?[\w.~-]+$/.test(name) && /^\d+\.\d+\.\d+[\w.+-]*$/.test(version)
 
 /** Global packages and everything bundled inside them. Linked local projects are left out. */
 export function readTools(root: string): Tool[] {
@@ -96,7 +99,7 @@ export function readTools(root: string): Tool[] {
   const read = (path: string): Dep[] => {
     try {
       const { name, version } = JSON.parse(readFileSync(join(path, 'package.json'), 'utf8')) as Partial<Dep>
-      return name && version ? [{ name, version }] : []
+      return name && version && isPackage(name, version) ? [{ name, version }] : []
     } catch {
       return []
     }
@@ -108,12 +111,15 @@ export function readTools(root: string): Tool[] {
 type Lock = { packages: Record<string, { name?: string; version?: string }> }
 
 /** What installing the newest version would really put on disk. Runs no package code. */
-async function resolveLatest(name: string): Promise<Tool> {
+async function resolveLatest({ name, version }: Dep): Promise<Tool> {
   // npm records paths wrongly under macOS's /var symlink, hence the real path.
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fixfirst-')))
   try {
+    // npm doesn't record where a global tool came from, so a private one can share its name with a stranger's.
+    const published = JSON.parse(await run('npm', ['view', name, 'versions', '--json'], { cwd: dir })) as string | string[]
+    if (![published].flat().includes(version)) throw new Error(`npm has no version ${version}, so yours may be a different package with the same name`)
     const args = ['install', `${name}@latest`, '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', dir]
-    await run('npm', args, { cwd: dir, timeout: 60_000 })
+    await run('npm', args, { cwd: dir })
     const { packages } = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8')) as Lock
     const all = Object.entries(packages).flatMap(([path, p]) =>
       path && p.version ? [{ path, name: p.name ?? path.split('node_modules/').at(-1)!, version: p.version }] : [],
@@ -139,16 +145,39 @@ export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
   })
 }
 
-/** Scopes you've pointed at another registry: their package names never leave the machine. */
-export async function privateScopes(): Promise<string[]> {
-  const { stdout } = await run('npm', ['config', 'list', '--json'])
-  return Object.keys(JSON.parse(stdout) as object).flatMap((key) => (/^@.+:registry$/.test(key) ? [`${key.split(':')[0]}/`] : []))
+/** What an upgrade would bring in that isn't there now. */
+export const newIn = (after: Map<string, Dep>, before: Map<string, Dep>) =>
+  [...after].filter(([id]) => !before.has(id)).map(([id, d]) => ({ id, inside: `${d.name} ${d.version}` }))
+
+export const PRIVATE_DEFAULT = "your npm settings use a private registry, so package names shouldn't be sent out"
+
+/** Scopes you've pointed at a private registry never leave the machine. With a private default, nothing can. */
+export async function npmRegistries(): Promise<{ isDefaultPublic: boolean; scopes: string[] }> {
+  const config = JSON.parse(await run('npm', ['config', 'list', '--json'])) as Record<string, unknown>
+  const scopes = Object.entries(config).flatMap(([key, url]) => (/^@.+:registry$/.test(key) && !isPublicRegistry(url) ? [`${key.split(':')[0]}/`] : []))
+  return { isDefaultPublic: isPublicRegistry(config.registry), scopes }
+}
+
+/** pnpm has settings of its own, on top of npm's. */
+export async function pnpmRegistries(): Promise<{ isDefaultPublic: boolean; scopes: string[] }> {
+  type Config = { registry?: string; registries?: Record<string, string | { scopes?: string[] }> }
+  const text = await run('pnpm', ['config', 'list', '--json']).catch((error: Error) => {
+    if (isPnpmMissing(error)) return '{}'
+    throw error
+  })
+  const { registry, registries = {} } = JSON.parse(text) as Config
+  // Older versions map a scope to its address; newer ones map an address to its scopes, with "@" for the default.
+  const all = Object.entries(registries).flatMap(([key, value]) => (typeof value === 'string' ? [[key, value]] : (value.scopes ?? []).map((scope) => [scope, key])))
+  const isDefault = (scope: string) => scope === 'default' || scope === '@'
+  const hidden = all.filter(([, url]) => !isPublicRegistry(url)).map(([scope]) => scope)
+  return { isDefaultPublic: (!registry || isPublicRegistry(registry)) && !hidden.some(isDefault), scopes: hidden.map((scope) => `${scope}/`) }
 }
 
 export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: string[] }> {
-  const [root, scopes] = await Promise.all([run('npm', ['root', '-g']), privateScopes()])
+  const [root, { isDefaultPublic, scopes }] = await Promise.all([run('npm', ['root', '-g']), npmRegistries()])
+  if (!isDefaultPublic) throw new Error(PRIVATE_DEFAULT)
   const isPrivate = (d: Dep) => scopes.some((scope) => d.name.startsWith(scope))
-  const all = readTools(root.stdout.trim())
+  const all = readTools(root.trim())
   const tools = all.filter((t) => !isPrivate(t)).map((t) => ({ ...t, deps: t.deps.filter((d) => !isPrivate(d)) }))
 
   const before = await vulnsIn(tools.map((t) => [t, ...t.deps]))
@@ -156,8 +185,8 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
   const warnings: string[] = []
   const latest = await Promise.all(
     hit.map(({ tool }) =>
-      resolveLatest(tool.name).catch(() => {
-        warnings.push(`Couldn't work out what upgrading ${tool.name} would install, so it's listed as having no upgrade.`)
+      resolveLatest(tool).catch((error: Error) => {
+        warnings.push(`Couldn't work out what upgrading ${tool.name} would install, so it's listed as having no upgrade: ${error.message.split('\n')[0]}`)
         return null
       }),
     ),
@@ -167,7 +196,10 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
 
   const packages = hit.map(({ tool, vulns }, i): Package => {
     const target = latest[i]
-    const to = target && target.version !== tool.version ? target.version : null
+    const adds = target ? newIn(after.get(tool.name)!, vulns) : []
+    const bad = adds.find((v) => v.id.startsWith('MAL-'))
+    if (bad) warnings.push(`Don't upgrade ${tool.name} to ${target!.version}: ${bad.inside} is listed as malicious (${bad.id})`)
+    const to = target && !bad && target.version !== tool.version ? target.version : null
     return {
       name: tool.name,
       from: tool.version,
@@ -176,6 +208,7 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
       command: 'active',
       requested: true,
       usedBy: [],
+      adds,
       upgrade: `npm install -g ${tool.name}@latest`,
       notes: [],
     }

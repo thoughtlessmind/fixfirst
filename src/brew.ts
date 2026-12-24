@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { delimiter, join, sep } from 'node:path'
 import { osvRecords } from './osv.ts'
 import type { Command, OsvRecord, Package } from './rank.ts'
+import { run } from './run.ts'
 
 export type Finding = {
   formula: string
@@ -20,19 +20,16 @@ type Installed = {
   }[]
 }
 
-function brew<T>(...args: string[]): Promise<T> {
-  return new Promise((resolve, reject) => {
-    // No auto-update: a scan must not change anything on the machine.
-    const env = { ...process.env, HOMEBREW_NO_AUTO_UPDATE: '1' }
-    execFile('brew', args, { env, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
-      try {
-        // `brew vulns` exits 1 when it finds something, so judge by the output instead.
-        resolve(JSON.parse(stdout) as T)
-      } catch {
-        reject(new Error(`brew ${args.join(' ')} failed: ${stderr.trim() || error?.message || 'no JSON output'}`))
-      }
-    })
-  })
+async function brew<T>(...args: string[]): Promise<T> {
+  // No auto-update: a scan must not change anything on the machine.
+  const result = await run('brew', args, { timeout: 300_000, env: { HOMEBREW_NO_AUTO_UPDATE: '1' } }).catch((error) => error as Error & { stdout?: string; stderr?: string; code?: string })
+  if (typeof result !== 'string' && result.code === 'ENOENT') throw result
+  try {
+    // `brew vulns` exits 1 when it finds something, so judge by the output instead.
+    return JSON.parse(typeof result === 'string' ? result : (result.stdout ?? '')) as T
+  } catch {
+    throw new Error(`brew ${args.join(' ')} failed: ${(typeof result === 'string' ? '' : result.stderr?.trim() || result.message) || 'no JSON output'}`)
+  }
 }
 
 /** Fixed only if OSV knows of a fix and does not list the new version as affected. */
@@ -40,7 +37,8 @@ export function isFixedBy({ tag, version }: Finding, latest: string | null, reco
   // Homebrew's _1 suffix is its own rebuild number; upstream tags never carry it.
   const newTag = latest && tag.includes(version) ? tag.replace(version, latest.replace(/_\d+$/, '')) : null
   const affected = record?.affected ?? []
-  const hasFix = affected.some((a) => a.ranges?.some((r) => r.events.some((e) => e.fixed)))
+  // Without a list of affected versions, there's no telling whether the new one is among them.
+  const hasFix = affected.some((a) => a.ranges?.some((r) => r.events.some((e) => e.fixed))) && affected.every((a) => !a.ranges || a.versions?.length)
   return newTag !== null && hasFix && !affected.some((a) => a.versions?.includes(newTag))
 }
 

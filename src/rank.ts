@@ -35,6 +35,8 @@ export type Package = {
   command: Command
   requested: boolean
   usedBy: string[]
+  /** Vulnerabilities the upgrade would bring in. */
+  adds?: { id: string; severity?: string; inside?: string }[]
   upgrade: string
   notes: string[]
 }
@@ -44,8 +46,9 @@ export type Known = {
   exploited: Map<string, string>
   now: Date
 }
-export type Fix = Omit<Package, 'vulns' | 'to'> & {
+export type Fix = Omit<Package, 'vulns' | 'to' | 'adds'> & {
   to: string
+  adds: { id: string; severity: Severity }[]
   severity: Severity
   exploitedIn: string | null
   fixes: string[]
@@ -100,7 +103,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
   const unfixed: Unfixed[] = []
   const windowsOnly: string[] = []
 
-  for (const { vulns: raw, to, ...pkg } of packages) {
+  for (const { vulns: raw, adds = [], to, ...pkg } of packages) {
     const all = raw.map((v) => {
       const record = records.get(v.id)
       const ids = [v.id, ...(v.aliases ?? []), ...(record?.aliases ?? [])]
@@ -129,6 +132,11 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
       fixes.push({
         ...pkg,
         to,
+        adds: adds
+          .map((v) => ({ id: v.id, severity: severityOf({ ...v, fixed: false }, records.get(v.id)), title: records.get(v.id)?.summary ?? null }))
+          .filter((v) => !isWindowsOnly(v.title))
+          .map(({ id, severity }) => ({ id, severity }))
+          .sort((a, b) => level(b.severity) - level(a.severity)),
         notes: [...(isMajorJump(pkg.from, to) ? [`major version jump (${pkg.from} → ${to}), so check its release notes`] : []), ...pkg.notes],
         severity: maxSeverity(cleared),
         exploitedIn: cleared[0].exploitedIn,
