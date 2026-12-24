@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +8,7 @@ import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
 import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
 import { findProjects, readNpmLock, readPnpmLock, safeBump } from '../src/projects.ts'
+import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
 import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
 const vuln = (id: string, over: Partial<Vuln> = {}): Vuln => ({ id, fixed: true, severity: 'HIGH', summary: id, ...over })
@@ -138,28 +140,35 @@ test('readNpmLock keeps public packages only', () => {
       'packages/ui': { name: '@me/ui', version: '1.0.0' },
       'node_modules/@me/ui': { resolved: 'packages/ui', link: true },
       'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' },
-      'node_modules/a/node_modules/@s/b': { version: '2.0.0' },
+      'node_modules/a/node_modules/@s/b': { version: '2.0.0', dev: true },
       'node_modules/secret': { version: '1.0.0', resolved: 'https://npm.corp.example/secret.tgz' },
       'node_modules/alias': { name: 'real', version: '3.0.0' },
     },
   }
   assert.deepEqual(readNpmLock(JSON.stringify(lock)), {
-    deps: [{ name: 'a', version: '1.0.0' }, { name: '@s/b', version: '2.0.0' }, { name: 'real', version: '3.0.0' }],
+    deps: [{ name: 'a', version: '1.0.0', dev: false }, { name: '@s/b', version: '2.0.0', dev: true }, { name: 'real', version: '3.0.0', dev: false }],
     members: ['packages/ui'],
   })
   assert.throws(() => readNpmLock('{"dependencies":{}}'), /old npm 6/)
 })
 
-test('readPnpmLock reads registry packages and workspace folders', () => {
+test('readPnpmLock reads registry packages, workspace folders and what is development-only', () => {
   const lock = `lockfileVersion: '9.0'
 
 importers:
 
   .:
     dependencies:
-      a:
-        specifier: ^1.0.0
-        version: 1.0.0
+      nick:
+        specifier: npm:a@^1.0.0
+        version: a@1.0.0(peer@3.0.0)
+      ui:
+        specifier: workspace:*
+        version: link:packages/ui
+    devDependencies:
+      '@s/b':
+        specifier: ^2.0.0
+        version: 2.0.0-rc.1
 
   packages/ui: {}
 
@@ -171,17 +180,49 @@ packages:
   a@1.0.0:
     resolution: {integrity: x}
     peerDependencies:
-      c: 1.0.0
+      peer: 3.0.0
+
+  deep@4.0.0:
+    resolution: {integrity: x}
+
+  peer@3.0.0:
+    resolution: {integrity: x}
 
   secret@https://codeload.github.com/me/secret/tar.gz/abc:
     resolution: {tarball: x}
 
 snapshots:
 
-  d@1.0.0: {}
+  '@s/b@2.0.0-rc.1': {}
+
+  a@1.0.0(peer@3.0.0):
+    dependencies:
+      peer: 3.0.0
+    optionalDependencies:
+      deep: 4.0.0
+    transitivePeerDependencies:
+      - supports-color
+
+  deep@4.0.0: {}
+
+  peer@3.0.0: {}
 `
-  assert.deepEqual(readPnpmLock(lock), { deps: [{ name: '@s/b', version: '2.0.0-rc.1' }, { name: 'a', version: '1.0.0' }], members: ['packages/ui'] })
+  const { deps, members } = readPnpmLock(lock)
+  assert.deepEqual(deps.map((d) => `${d.name}@${d.version}${d.dev ? ' dev' : ''}`), ['@s/b@2.0.0-rc.1 dev', 'a@1.0.0', 'deep@4.0.0', 'peer@3.0.0'])
+  assert.deepEqual(members, ['packages/ui'])
+  // A link it can't follow means nothing gets called development-only.
+  assert.equal(readPnpmLock(lock.replace('  deep@4.0.0: {}', '')).deps.some((d) => d.dev), false)
   assert.throws(() => readPnpmLock("lockfileVersion: '6.0'"), /pnpm 8/)
+})
+
+test('a project whose worst problems are development-only ranks lower, but severity still wins', () => {
+  const project = (name: string, vulns: Vuln[]) => pkg(name, vulns, { project: true, from: '', to: '', command: 'none' })
+  const { fixes } = run([
+    project('dev', [vuln('A', { dev: true })]),
+    project('shipped', [vuln('B', { dev: true }), vuln('C')]),
+    project('dev-critical', [vuln('D', { dev: true, severity: 'CRITICAL' })]),
+  ])
+  assert.deepEqual(fixes.map((f) => [f.name, f.devFixes, f.devOnly]), [['dev-critical', 1, true], ['shipped', 1, false], ['dev', 1, true]])
 })
 
 test('safeBump stays on the same major and skips prereleases', () => {
@@ -205,4 +246,64 @@ test('findProjects trusts packageManager, skips node_modules, and keeps private 
   const { projects, warnings } = findProjects(root)
   assert.deepEqual(projects.map((p) => [p.dir.split('/').at(-1), p.manager, p.deps.map((d) => d.name)]).sort(), [['both', 'pnpm', []], ['scoped', 'npm', ['a']]])
   assert.equal(warnings.length, 3)
+})
+
+test('treeHash matches git', (t) => {
+  const root = tempDir(t)
+  mkdirSync(join(root, 'a'))
+  for (const [name, text] of [['a/x.md', 'hi'], ['a.txt', 'é'], ['run.sh', 'echo']]) writeFileSync(join(root, name), text)
+  chmodSync(join(root, 'run.sh'), 0o755)
+  symlinkSync('a.txt', join(root, 'link'))
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  git('add', '.')
+  assert.equal(treeHash(root), git('write-tree'))
+})
+
+test('findSkills reads the install record, follows links once, and honours the blocklist', (t) => {
+  const home = tempDir(t)
+  const write = (path: string, text: string) => {
+    mkdirSync(join(home, path, '..'), { recursive: true })
+    writeFileSync(join(home, path), text)
+  }
+  write('.agents/skills/known/SKILL.md', 'x')
+  write('.agents/skills/known/scripts/go.sh', 'x')
+  write('.agents/skills/mine/SKILL.md', 'x')
+  write('.claude/skills/known/SKILL.md', 'older')
+  symlinkSync(join(home, '.agents/skills/mine'), join(home, '.claude/skills/mine'))
+  const hash = treeHash(join(home, '.agents/skills/known'))
+  write('.agents/.skill-lock.json', JSON.stringify({ skills: { known: { source: 'o/r', sourceType: 'github', skillPath: 'skills/known/SKILL.md', skillFolderHash: hash } } }))
+  write('plugin/hooks/hooks.json', '{}')
+  write('.claude/plugins/installed_plugins.json', JSON.stringify({ plugins: { 'p@m': [{ installPath: join(home, 'plugin'), gitCommitSha: 'abc' }] } }))
+  write('.claude/plugins/known_marketplaces.json', JSON.stringify({ m: { source: { source: 'github', repo: 'o/market' } } }))
+  write('.claude/plugins/marketplaces/m/.claude-plugin/marketplace.json', JSON.stringify({ plugins: [{ name: 'p', source: './plugins/p' }] }))
+  write('.claude/plugins/blocklist.json', JSON.stringify({ plugins: [{ plugin: 'p@m', text: 'steals keys' }] }))
+  const skills = findSkills(home)
+  assert.deepEqual(skills.map((s) => [s.name, s.repo, s.folder, s.runsCode, s.blocked]), [
+    ['known', 'o/r', 'skills/known', true, undefined],
+    ['mine', undefined, '', false, undefined],
+    ['known (Claude Code copy)', 'o/r', 'skills/known', false, undefined],
+    ['p (plugin)', 'o/market', 'plugins/p', true, 'steals keys'],
+  ])
+  assert.deepEqual(reviewSkills(skills, new Map()).edited, ['known (Claude Code copy)'])
+})
+
+test('reviewSkills covers every kind of result', () => {
+  const skill = (name: string, over: Partial<Skill> = {}): Skill => ({ name, repo: 'o/ok', folder: `skills/${name}`, ref: 'HEAD', commit: 'c1', savedHash: 'h1', localHash: 'h1', runsCode: false, ...over })
+  const plugin = (name: string, over: Partial<Skill> = {}) => skill(name, { folder: '', savedHash: undefined, localHash: undefined, ...over })
+  const source = (state: Source['state'], trees: Record<string, string> = {}): Source => ({ state, head: 'c2', trees: new Map([['HEAD', new Map(Object.entries(trees))]]) })
+  const review = reviewSkills(
+    [
+      skill('same'), skill('newer'), skill('removed'), skill('edited', { localHash: 'h9' }), skill('mine', { repo: undefined }),
+      skill('deleted', { repo: 'o/gone' }), skill('old', { repo: 'o/archived' }), skill('limited', { repo: 'o/limited' }),
+      plugin('moved'), plugin('pinned', { pinned: 'c1' }), plugin('blocked', { commit: 'c2', blocked: 'bad' }),
+    ],
+    new Map([
+      ['o/ok', source('ok', { 'skills/same': 'h1', 'skills/newer': 'h2', 'skills/edited': 'h1' })],
+      ['o/gone', source('gone')], ['o/archived', source('archived', { 'skills/old': 'h1' })], ['o/limited', source('unchecked')],
+    ]),
+  )
+  assert.deepEqual(review.newer, [{ repo: 'o/ok', names: ['newer', 'moved'], link: 'https://github.com/o/ok/compare/c1...HEAD' }])
+  assert.deepEqual(review.gone.map((g) => g.names), [['removed'], ['deleted'], ['old']])
+  assert.deepEqual([review.edited, review.unknown, review.unchecked, review.blocked], [['edited'], ['mine'], ['limited'], [{ name: 'blocked', reason: 'bad' }]])
 })

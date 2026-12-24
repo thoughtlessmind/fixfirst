@@ -19,6 +19,8 @@ export type Vuln = {
   aliases?: string[]
   /** The bundled dependency it is in, when it isn't in the package itself. */
   inside?: string
+  /** Only in a project's development dependencies. */
+  dev?: boolean
 }
 /** active: your shell runs this copy. shadowed: your shell runs another copy. none: no command on PATH. */
 export type Command = 'active' | 'shadowed' | 'none'
@@ -51,6 +53,10 @@ export type Fix = Omit<Package, 'vulns' | 'to'> & {
   /** The dependencies the remaining ones are in. */
   remainingIn: string[]
   worst: string | null
+  /** How many of the fixed ones are only in development dependencies. */
+  devFixes: number
+  /** True when the worst ones are all development-only. */
+  devOnly: boolean
   daysKnown: number | null
 }
 export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; upgradeWontHelp: boolean }
@@ -84,7 +90,8 @@ export function isMajorJump(from: string, to: string): boolean {
 }
 
 function exposure(f: Fix): number {
-  if (f.command === 'active' || f.project) return 2
+  if (f.project) return f.devOnly ? 0 : 2
+  if (f.command === 'active') return 2
   return f.requested || f.usedBy.length > 0 ? 1 : 0
 }
 
@@ -101,6 +108,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         id: v.id,
         fixed: v.fixed,
         inside: v.inside,
+        dev: v.dev === true,
         title: titleOf(v, pkg.project, record),
         severity: severityOf(v, record),
         exploitedIn: ids.map((id) => exploited.get(id)).find(Boolean) ?? null,
@@ -110,7 +118,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
     windowsOnly.push(...all.filter((v) => isWindowsOnly(v.title)).map((v) => v.id))
     const vulns = all
       .filter((v) => !isWindowsOnly(v.title))
-      .sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity))
+      .sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity) || Number(a.dev) - Number(b.dev))
     const maxSeverity = (vs: typeof vulns) => vs.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN')
     const cleared = vulns.filter((v) => v.fixed)
     const left = vulns.filter((v) => !v.fixed)
@@ -127,6 +135,8 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         remaining: left.map((v) => v.id),
         remainingIn: [...new Set(left.flatMap((v) => v.inside ?? []))],
         worst: cleared[0].title,
+        devFixes: cleared.filter((v) => v.dev).length,
+        devOnly: cleared[0].dev,
         daysKnown: dates.length ? Math.floor((now.getTime() - Math.min(...dates)) / 86_400_000) : null,
       })
     }

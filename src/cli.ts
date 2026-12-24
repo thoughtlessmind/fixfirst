@@ -4,6 +4,7 @@ import { scanBrew } from './brew.ts'
 import { scanNode, scanNpm } from './node.ts'
 import { getJson, osvRecords } from './osv.ts'
 import { scanProjects } from './projects.ts'
+import { scanSkills, type Review } from './skills.ts'
 import { rank, type Fix, type OsvRecord, type Package } from './rank.ts'
 
 const HELP = `fixfirst: the upgrades that fix real vulnerabilities on your Mac, most urgent first
@@ -11,13 +12,15 @@ const HELP = `fixfirst: the upgrades that fix real vulnerabilities on your Mac, 
   fixfirst [folder...]
 
 Checks Homebrew packages, the Node.js copies on your PATH, and global npm packages.
+Also lists the AI skills and Claude Code plugins worth a look.
 Give it folders to check the npm and pnpm projects in them too.
 
   --all    show every fix, not just the top 5
   --json   print everything as JSON
   --help   show this message
 
-It never upgrades anything. Package names and versions go to OSV.dev and npm.
+It never upgrades anything. Package names and versions go to OSV.dev and npm,
+and GitHub is asked about the repositories your skills came from.
 Run "brew update" first for the newest Homebrew versions.`
 
 const KEV = 'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json'
@@ -35,11 +38,15 @@ async function scan(folders: string[], now: Date) {
       warnings.push(`${name} was NOT checked: ${error.message}`)
       return { packages: [] }
     })
-  const [brew, node, npm, projects, exploited] = await Promise.all([
+  const [brew, node, npm, projects, skills, exploited] = await Promise.all([
     source('Homebrew', scanBrew()),
     source('Node.js', scanNode(now)),
     source('Global npm packages', scanNpm()),
     source('Your projects', scanProjects(folders)),
+    scanSkills().catch((error: Error) => {
+      warnings.push(`AI skills were NOT checked: ${error.message}`)
+      return null
+    }),
     getJson<{ vulnerabilities: { cveID: string; vendorProject: string; product: string }[] }>(KEV)
       .then((kev) => new Map(kev.vulnerabilities.map((v) => [v.cveID, `${v.vendorProject} ${v.product}`])))
       .catch(() => {
@@ -58,6 +65,7 @@ async function scan(folders: string[], now: Date) {
     packages: packages.filter((p) => p.vulns.length > 0).length,
     vulnerabilities: packages.reduce((n, p) => n + p.vulns.length, 0),
     projects: projects.projects ?? 0,
+    skills,
     notScanned: sources.flatMap((s) => s.notScanned ?? []),
     warnings: [...warnings, ...sources.flatMap((s) => s.warnings ?? [])],
   }
@@ -76,6 +84,7 @@ function show(f: Fix, i: number): string {
     `   Fixes ${plural(f.fixes.length, 'vulnerability', 'vulnerabilities')}${f.remaining.length ? `; ${f.remaining.length} would remain${f.remainingIn.length ? ` in ${f.remainingIn.slice(0, 3).join(', ')}${f.remainingIn.length > 3 ? ` and ${f.remainingIn.length - 3} more` : ''}` : ''}` : ''}` +
       (f.daysKnown === null ? '' : `. Oldest has been public for ${plural(f.daysKnown, 'day')}`),
     f.worst && `   Worst: ${clean(f.worst)}`,
+    f.devFixes > 0 && `   ${f.devFixes === f.fixes.length ? 'All' : f.devFixes} of these are only in development dependencies`,
     f.exploitedIn && `   Attackers have used this against: ${clean(f.exploitedIn)}`,
     !f.project && `   Who runs it: ${whoRunsIt(f)}`,
     f.notes.length > 0 && `   Before upgrading: ${f.notes.join('; ')}`,
@@ -83,6 +92,26 @@ function show(f: Fix, i: number): string {
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+function showSkills(r: Review): string {
+  // Names come from folders and lockfiles that others wrote, so clean those too.
+  const names = (list: string[]) => list.map((n) => clean(n) + (r.runsCode.includes(n) ? '*' : '')).join(', ')
+  const lines = [
+    ...r.blocked.map((b) => `  REMOVE THIS: ${names([b.name])}. Claude Code blocks it: ${clean(b.reason)}`),
+    r.edited.length > 0 && `  Doesn't match what was installed (edited, or an old copy): ${names(r.edited)}`,
+    ...r.gone.map((g) => `  No longer maintained (${g.why}): ${names(g.names)}, from ${clean(g.link)}`),
+    ...r.newer.map((g) => `  Newer version: ${names(g.names)}\n    Read the changes before you update: ${clean(g.link)}`),
+    r.unknown.length > 0 && `  Nothing records where these came from, so they can't be checked (fine if you wrote them): ${names(r.unknown)}`,
+    r.archivedUnknown > 0 && `  Couldn't ask GitHub whether ${plural(r.archivedUnknown, 'repository is', 'repositories are')} still maintained. Try again in an hour, or set GITHUB_TOKEN`,
+    r.unchecked.length > 0 && `  Couldn't check for changes: ${names(r.unchecked)}`,
+  ].filter(Boolean)
+  return [
+    `Skills to review (${plural(r.total, 'skill or plugin', 'skills and plugins')} found)`,
+    ...(lines.length ? lines : ['  Nothing has changed since you installed them']),
+    r.runsCode.length > 0 && '  * includes scripts or hooks that can run on this Mac',
+    '  What the skills say was NOT checked for malicious instructions. Snyk Agent Scan and Cisco skill-scanner try to do that.',
+  ].filter(Boolean).join('\n')
 }
 
 async function main() {
@@ -99,6 +128,8 @@ async function main() {
   console.log(`${plural(result.vulnerabilities, 'vulnerability', 'vulnerabilities')} in ${plural(result.packages, 'place')}.${positionals.length ? ` Checked ${plural(result.projects, 'project')}.` : ''} ${plural(fixes.length, 'upgrade')} would help.\n`)
   for (const [i, f] of shown.entries()) console.log(`${show(f, i)}\n`)
   if (fixes.length > shown.length) console.log(`${fixes.length - shown.length} more: ${fixes.slice(shown.length).map((f) => f.name).join(', ')} (--all shows them)`)
+
+  if (result.skills?.total) console.log(`${showSkills(result.skills)}\n`)
 
   const useless = unfixed.filter((u) => u.upgradeWontHelp)
   const waiting = unfixed.filter((u) => !u.upgradeWontHelp && !fixes.some((f) => f.name === u.name))

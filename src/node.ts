@@ -10,7 +10,7 @@ const run = promisify(execFile)
 
 type Release = { version: string; lts: string | false }
 type Schedule = Record<string, { end: string }>
-export type Dep = { name: string; version: string }
+export type Dep = { name: string; version: string; /** Only used for development, never shipped. */ dev?: boolean }
 export type Tool = Dep & { deps: Dep[] }
 
 /** Newest release of the same major, or the newest LTS once that major is out of support. */
@@ -122,7 +122,7 @@ async function resolveLatest(name: string): Promise<Tool> {
   }
 }
 
-/** For each list of packages: every vulnerability id, and the first package it was found in. */
+/** For each list of packages: every vulnerability id, and a package it was found in, shipped ones first. */
 export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
   const key = (d: Dep) => `${d.name}@${d.version}`
   const deps = [...new Map(lists.flat().map((d) => [key(d), d])).values()]
@@ -130,7 +130,7 @@ export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
   const byDep = new Map(deps.map((d, i) => [key(d), ids[i]]))
   return lists.map((list) => {
     const found = new Map<string, Dep>()
-    for (const d of list) for (const id of byDep.get(key(d))!) if (!found.has(id)) found.set(id, d)
+    for (const d of list) for (const id of byDep.get(key(d))!) if (!found.has(id) || (found.get(id)!.dev && !d.dev)) found.set(id, d)
     return found
   })
 }

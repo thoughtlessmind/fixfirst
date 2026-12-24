@@ -1,20 +1,43 @@
 {
   "name": "fixfirst",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Ranks the few Homebrew, Node.js and global npm upgrades that fix real vulnerabilities on your Mac",
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "node --test",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "prepack": "npm run build"
   },
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^24.19.5",
     "typescript": "^7.1.2"
-  }
+  },
+  "bin": {
+    "fixfirst": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "vendor"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thoughtlessmind/fixfirst.git"
+  },
+  "keywords": [
+    "security",
+    "vulnerabilities",
+    "homebrew",
+    "npm",
+    "pnpm",
+    "macos"
+  ]
 }

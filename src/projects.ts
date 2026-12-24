@@ -11,7 +11,7 @@ const run = promisify(execFile)
 type Manager = 'npm' | 'pnpm'
 type Project = { dir: string; label: string; manager: Manager; deps: Dep[]; members: string[]; ownRegistry: boolean }
 type Manifest = { packageManager?: string; devEngines?: unknown; dependencies?: object; devDependencies?: object; optionalDependencies?: object }
-type NpmLock = { packages?: Record<string, { name?: string; version?: string; resolved?: string; link?: boolean }> }
+type NpmLock = { packages?: Record<string, { name?: string; version?: string; resolved?: string; link?: boolean; dev?: boolean }> }
 type Lock = { deps: Dep[]; /** workspace folders, relative to the lockfile */ members: string[] }
 
 const LOCKS = { npm: 'package-lock.json', pnpm: 'pnpm-lock.yaml' } as const
@@ -23,9 +23,49 @@ export function readNpmLock(text: string): Lock {
   const deps = Object.entries(packages).flatMap(([path, p]) => {
     const name = p.name ?? path.split('node_modules/').at(-1)!
     const isPublic = !p.resolved || p.resolved.startsWith('https://registry.npmjs.org/')
-    return path.includes('node_modules/') && !p.link && p.version && isPublic ? [{ name, version: p.version }] : []
+    return path.includes('node_modules/') && !p.link && p.version && isPublic ? [{ name, version: p.version, dev: p.dev === true }] : []
   })
   return { deps, members: Object.keys(packages).filter((path) => path && !path.includes('node_modules/')) }
+}
+
+/** Follows shipped dependencies through the lockfile. Null when a link can't be followed, so nothing is called development-only by mistake. */
+function shippedInPnpm(importers: string, snapshots: string): Set<string> | null {
+  const graph = new Map<string, string[]>()
+  const roots: string[] = []
+  const unquote = (s: string) => s.replace(/^'(.*)'$/, '$1')
+  // A version is "1.2.3(peer@1)", or "real-name@1.2.3" for an alias.
+  const target = (name: string, version: string) => (/^@?[^@(]+@/.test(version) ? version : `${name}@${version}`)
+  const isLocal = (version: string) => /^(link|file|workspace):/.test(version)
+
+  let group = ''
+  let name = ''
+  for (const line of importers.split('\n')) {
+    const heading = /^ {4}(\w+):$/.exec(line)
+    if (heading) group = heading[1]
+    const dep = /^ {6}(\S+):$/.exec(line)
+    if (dep) name = unquote(dep[1])
+    const version = /^ {8}version: (.+)$/.exec(line)
+    if (version && group !== 'devDependencies' && !isLocal(unquote(version[1]))) roots.push(target(name, unquote(version[1])))
+  }
+  let deps: string[] = []
+  for (const line of snapshots.split('\n')) {
+    const entry = /^ {2}(\S.*?):( \{\})?$/.exec(line)
+    if (entry) graph.set(unquote(entry[1]), (deps = []))
+    const heading = /^ {4}(\w+):/.exec(line)
+    if (heading) group = heading[1]
+    const dep = /^ {6}(\S+): (.+)$/.exec(line)
+    if (dep && /^(optionalD|d)ependencies$/.test(group) && !isLocal(unquote(dep[2]))) deps.push(target(unquote(dep[1]), unquote(dep[2])))
+  }
+  const seen = new Set<string>()
+  const queue = [...roots]
+  for (let key = queue.pop(); key; key = queue.pop()) {
+    if (seen.has(key)) continue
+    const next = graph.get(key)
+    if (!next) return null
+    seen.add(key)
+    queue.push(...next)
+  }
+  return new Set([...seen].map((key) => key.split('(')[0]))
 }
 
 /** Public packages in a pnpm-lock.yaml, from the keys of its `packages:` section. */
@@ -34,8 +74,14 @@ export function readPnpmLock(text: string): Lock {
   if (!version || Number(version) < 9) throw new Error('its pnpm-lock.yaml is from pnpm 8 or older; run "pnpm install" with a newer pnpm')
   const section = (name: string) => text.split(new RegExp(`^${name}:$`, 'm'))[1]?.split(/^\S/m)[0] ?? ''
   // Versions that aren't plain semver are git, tarball or local dependencies.
-  const deps = [...section('packages').matchAll(/^ {2}'?(@?[^@'\s]+)@(\d+\.\d+\.\d+[^:'(\s]*)'?:$/gm)].map(([, name, version]) => ({ name, version }))
-  const members = [...section('importers').matchAll(/^ {2}'?([^'\s][^':]*)'?:/gm)].map(([, path]) => path).filter((path) => path !== '.')
+  const importers = section('importers')
+  const shipped = shippedInPnpm(importers, section('snapshots'))
+  const deps = [...section('packages').matchAll(/^ {2}'?(@?[^@'\s]+)@(\d+\.\d+\.\d+[^:'(\s]*)'?:$/gm)].map(([, name, version]) => ({
+    name,
+    version,
+    dev: shipped !== null && !shipped.has(`${name}@${version}`),
+  }))
+  const members = [...importers.matchAll(/^ {2}'?([^'\s][^':]*)'?:/gm)].map(([, path]) => path).filter((path) => path !== '.')
   return { deps, members }
 }
 
@@ -188,7 +234,7 @@ export async function scanProjects(roots: string[]): Promise<{ packages: Package
         to: after && [...vulns.keys()].some((id) => !after.has(id)) ? '' : null,
         vulns: [...vulns].map(([id, d]) => {
           const still = after?.get(id)
-          return { id, inside: still ? `${still.name} ${still.version}` : `${d.name} ${d.version}`, fixed: after !== null && !still }
+          return { id, inside: still ? `${still.name} ${still.version}` : `${d.name} ${d.version}`, fixed: after !== null && !still, dev: d.dev }
         }),
         command: 'none',
         requested: true,
