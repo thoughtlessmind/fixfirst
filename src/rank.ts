@@ -24,6 +24,8 @@ export type Vuln = {
 export type Command = 'active' | 'shadowed' | 'none'
 export type Package = {
   name: string
+  /** One of your projects, rather than something installed. It has no version of its own. */
+  project?: boolean
   from: string
   /** null when there is nothing newer. */
   to: string | null
@@ -46,6 +48,8 @@ export type Fix = Omit<Package, 'vulns' | 'to'> & {
   exploitedIn: string | null
   fixes: string[]
   remaining: string[]
+  /** The dependencies the remaining ones are in. */
+  remainingIn: string[]
   worst: string | null
   daysKnown: number | null
 }
@@ -64,11 +68,11 @@ function severityOf(v: Vuln, record?: OsvRecord): Severity {
   return v4 ? severityV4(v4.score) : 'UNKNOWN'
 }
 
-function titleOf(v: Vuln, record?: OsvRecord): string | null {
+function titleOf(v: Vuln, project: boolean | undefined, record?: OsvRecord): string | null {
   const title = v.summary || record?.summary || record?.details?.split(/\n|(?<=\.)\s/)[0]
   if (!title) return null
   const short = title.length > 160 ? `${title.slice(0, 159)}…` : title
-  return v.inside ? `${short} (in ${v.inside}, which it bundles)` : short
+  return v.inside ? `${short} (in ${v.inside}${project ? '' : ', which it bundles'})` : short
 }
 
 // shortcut: reads the advisory title, since OSV has no platform field for these; revisit if it does
@@ -80,7 +84,7 @@ export function isMajorJump(from: string, to: string): boolean {
 }
 
 function exposure(f: Fix): number {
-  if (f.command === 'active') return 2
+  if (f.command === 'active' || f.project) return 2
   return f.requested || f.usedBy.length > 0 ? 1 : 0
 }
 
@@ -96,7 +100,8 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
       return {
         id: v.id,
         fixed: v.fixed,
-        title: titleOf(v, record),
+        inside: v.inside,
+        title: titleOf(v, pkg.project, record),
         severity: severityOf(v, record),
         exploitedIn: ids.map((id) => exploited.get(id)).find(Boolean) ?? null,
         published: record?.published,
@@ -110,7 +115,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
     const cleared = vulns.filter((v) => v.fixed)
     const left = vulns.filter((v) => !v.fixed)
 
-    if (to && cleared.length > 0) {
+    if (to !== null && cleared.length > 0) {
       const dates = cleared.flatMap((v) => (v.published ? [Date.parse(v.published)] : []))
       fixes.push({
         ...pkg,
@@ -120,6 +125,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         exploitedIn: cleared[0].exploitedIn,
         fixes: cleared.map((v) => v.id),
         remaining: left.map((v) => v.id),
+        remainingIn: [...new Set(left.flatMap((v) => v.inside ?? []))],
         worst: cleared[0].title,
         daysKnown: dates.length ? Math.floor((now.getTime() - Math.min(...dates)) / 86_400_000) : null,
       })

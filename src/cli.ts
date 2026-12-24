@@ -3,11 +3,15 @@ import { parseArgs, stripVTControlCharacters } from 'node:util'
 import { scanBrew } from './brew.ts'
 import { scanNode, scanNpm } from './node.ts'
 import { getJson, osvRecords } from './osv.ts'
+import { scanProjects } from './projects.ts'
 import { rank, type Fix, type OsvRecord, type Package } from './rank.ts'
 
 const HELP = `fixfirst: the upgrades that fix real vulnerabilities on your Mac, most urgent first
 
+  fixfirst [folder...]
+
 Checks Homebrew packages, the Node.js copies on your PATH, and global npm packages.
+Give it folders to check the npm and pnpm projects in them too.
 
   --all    show every fix, not just the top 5
   --json   print everything as JSON
@@ -22,19 +26,20 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 // Advisory text comes from strangers: keep it from driving the terminal.
 const clean = (s: string) => stripVTControlCharacters(s).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
 
-type Source = { packages: Package[]; records?: Map<string, OsvRecord>; notScanned?: string[]; warnings?: string[] }
+type Source = { projects?: number; packages: Package[]; records?: Map<string, OsvRecord>; notScanned?: string[]; warnings?: string[] }
 
-async function scan(now: Date) {
+async function scan(folders: string[], now: Date) {
   const warnings: string[] = []
   const source = (name: string, work: Promise<Source>) =>
     work.catch((error: Error): Source => {
       warnings.push(`${name} was NOT checked: ${error.message}`)
       return { packages: [] }
     })
-  const [brew, node, npm, exploited] = await Promise.all([
+  const [brew, node, npm, projects, exploited] = await Promise.all([
     source('Homebrew', scanBrew()),
     source('Node.js', scanNode(now)),
     source('Global npm packages', scanNpm()),
+    source('Your projects', scanProjects(folders)),
     getJson<{ vulnerabilities: { cveID: string; vendorProject: string; product: string }[] }>(KEV)
       .then((kev) => new Map(kev.vulnerabilities.map((v) => [v.cveID, `${v.vendorProject} ${v.product}`])))
       .catch(() => {
@@ -42,7 +47,7 @@ async function scan(now: Date) {
         return new Map<string, string>()
       }),
   ])
-  const sources = [brew, node, npm]
+  const sources = [brew, node, npm, projects]
   const packages = sources.flatMap((s) => s.packages)
   const ids = new Set(packages.flatMap((p) => p.vulns.map((v) => v.id)))
   const records = new Map([...(brew.records ?? []), ...(await osvRecords([...ids].filter((id) => !brew.records?.has(id))))])
@@ -52,6 +57,7 @@ async function scan(now: Date) {
     ...rank(packages, { records, exploited, now }),
     packages: packages.filter((p) => p.vulns.length > 0).length,
     vulnerabilities: packages.reduce((n, p) => n + p.vulns.length, 0),
+    projects: projects.projects ?? 0,
     notScanned: sources.flatMap((s) => s.notScanned ?? []),
     warnings: [...warnings, ...sources.flatMap((s) => s.warnings ?? [])],
   }
@@ -66,12 +72,12 @@ function whoRunsIt(f: Fix): string {
 
 function show(f: Fix, i: number): string {
   return [
-    `${i + 1}. ${f.name} ${f.from} → ${f.to}  [${f.severity}${f.exploitedIn ? ', EXPLOITED' : ''}]`,
-    `   Fixes ${plural(f.fixes.length, 'vulnerability', 'vulnerabilities')}${f.remaining.length ? `; ${f.remaining.length} would remain` : ''}` +
+    `${i + 1}. ${f.name}${f.project ? '' : ` ${f.from} → ${f.to}`}  [${f.severity}${f.exploitedIn ? ', EXPLOITED' : ''}]`,
+    `   Fixes ${plural(f.fixes.length, 'vulnerability', 'vulnerabilities')}${f.remaining.length ? `; ${f.remaining.length} would remain${f.remainingIn.length ? ` in ${f.remainingIn.slice(0, 3).join(', ')}${f.remainingIn.length > 3 ? ` and ${f.remainingIn.length - 3} more` : ''}` : ''}` : ''}` +
       (f.daysKnown === null ? '' : `. Oldest has been public for ${plural(f.daysKnown, 'day')}`),
     f.worst && `   Worst: ${clean(f.worst)}`,
     f.exploitedIn && `   Attackers have used this against: ${clean(f.exploitedIn)}`,
-    `   Who runs it: ${whoRunsIt(f)}`,
+    !f.project && `   Who runs it: ${whoRunsIt(f)}`,
     f.notes.length > 0 && `   Before upgrading: ${f.notes.join('; ')}`,
     f.upgrade && `   $ ${f.upgrade}`,
   ]
@@ -80,17 +86,17 @@ function show(f: Fix, i: number): string {
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' } } })
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' } } })
   if (values.help) return console.log(HELP)
 
-  if (process.stderr.isTTY) console.error('Scanning, about a minute...')
-  const result = await scan(new Date())
+  if (process.stderr.isTTY) console.error('Scanning, about a minute, or longer with many projects...')
+  const result = await scan(positionals, new Date())
   if (values.json) return console.log(JSON.stringify(result, null, 2))
 
   const { fixes, unfixed, windowsOnly, notScanned, warnings } = result
   const shown = values.all ? fixes : fixes.slice(0, 5)
   for (const w of warnings) console.log(`Warning: ${clean(w)}\n`)
-  console.log(`${plural(result.vulnerabilities, 'vulnerability', 'vulnerabilities')} in ${plural(result.packages, 'package')}. ${plural(fixes.length, 'upgrade')} would help.\n`)
+  console.log(`${plural(result.vulnerabilities, 'vulnerability', 'vulnerabilities')} in ${plural(result.packages, 'place')}.${positionals.length ? ` Checked ${plural(result.projects, 'project')}.` : ''} ${plural(fixes.length, 'upgrade')} would help.\n`)
   for (const [i, f] of shown.entries()) console.log(`${show(f, i)}\n`)
   if (fixes.length > shown.length) console.log(`${fixes.length - shown.length} more: ${fixes.slice(shown.length).map((f) => f.name).join(', ')} (--all shows them)`)
 
@@ -98,9 +104,9 @@ async function main() {
   const waiting = unfixed.filter((u) => !u.upgradeWontHelp && !fixes.some((f) => f.name === u.name))
   const list = (us: typeof unfixed) => us.map((u) => `${u.name} (${u.exploitedIn ? 'EXPLOITED, ' : ''}${u.severity.toLowerCase()})`).join(', ')
   if (useless.length) console.log(`Upgrade exists, but no confirmed security fix in it: ${list(useless)}`)
-  if (waiting.length) console.log(`No upgrade yet: ${list(waiting)}`)
+  if (waiting.length) console.log(`No fix found: ${list(waiting)}`)
   if (windowsOnly.length) console.log(`Ignored: ${plural(windowsOnly.length, 'Windows-only vulnerability', 'Windows-only vulnerabilities')}`)
-  console.log(`Not checked: ${notScanned.length ? `${plural(notScanned.length, 'package')} with no public source to match, ` : ''}apps, your projects, and Node copies that aren't on your PATH`)
+  console.log(`Not checked: ${notScanned.length ? `${plural(notScanned.length, 'package')} with no public source to match, ` : ''}apps, ${positionals.length ? '' : 'your projects (give it a folder), '}and Node copies that aren't on your PATH`)
 }
 
 main().catch((error: Error) => {

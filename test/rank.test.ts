@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test'
 import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
 import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
+import { findProjects, readNpmLock, readPnpmLock, safeBump } from '../src/projects.ts'
 import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
 const vuln = (id: string, over: Partial<Vuln> = {}): Vuln => ({ id, fixed: true, severity: 'HIGH', summary: id, ...over })
@@ -128,4 +129,80 @@ test('readTools finds nested and scoped dependencies but skips linked projects',
   assert.deepEqual(readTools(join(root, 'global')), [
     { name: '@s/tool', version: '1.0.0', deps: [{ name: 'a', version: '1.0.0' }, { name: 'b', version: '1.0.0' }] },
   ])
+})
+
+test('readNpmLock keeps public packages only', () => {
+  const lock = {
+    packages: {
+      '': { name: 'app', version: '1.0.0' },
+      'packages/ui': { name: '@me/ui', version: '1.0.0' },
+      'node_modules/@me/ui': { resolved: 'packages/ui', link: true },
+      'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' },
+      'node_modules/a/node_modules/@s/b': { version: '2.0.0' },
+      'node_modules/secret': { version: '1.0.0', resolved: 'https://npm.corp.example/secret.tgz' },
+      'node_modules/alias': { name: 'real', version: '3.0.0' },
+    },
+  }
+  assert.deepEqual(readNpmLock(JSON.stringify(lock)), {
+    deps: [{ name: 'a', version: '1.0.0' }, { name: '@s/b', version: '2.0.0' }, { name: 'real', version: '3.0.0' }],
+    members: ['packages/ui'],
+  })
+  assert.throws(() => readNpmLock('{"dependencies":{}}'), /old npm 6/)
+})
+
+test('readPnpmLock reads registry packages and workspace folders', () => {
+  const lock = `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      a:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  packages/ui: {}
+
+packages:
+
+  '@s/b@2.0.0-rc.1':
+    resolution: {integrity: x}
+
+  a@1.0.0:
+    resolution: {integrity: x}
+    peerDependencies:
+      c: 1.0.0
+
+  secret@https://codeload.github.com/me/secret/tar.gz/abc:
+    resolution: {tarball: x}
+
+snapshots:
+
+  d@1.0.0: {}
+`
+  assert.deepEqual(readPnpmLock(lock), { deps: [{ name: '@s/b', version: '2.0.0-rc.1' }, { name: 'a', version: '1.0.0' }], members: ['packages/ui'] })
+  assert.throws(() => readPnpmLock("lockfileVersion: '6.0'"), /pnpm 8/)
+})
+
+test('safeBump stays on the same major and skips prereleases', () => {
+  assert.equal(safeBump('16.1.6', ['16.1.6', '16.10.0', '16.9.0', '16.11.0-canary.1', '17.0.0']), '16.10.0')
+  assert.equal(safeBump('0.6.1', ['0.6.2', '0.7.0']), '0.6.2')
+  assert.equal(safeBump('1.2.0', ['1.1.0', '1.2.0']), null)
+})
+
+test('findProjects trusts packageManager, skips node_modules, and keeps private registries private', (t) => {
+  const root = tempDir(t)
+  const npm = JSON.stringify({ packages: { 'node_modules/a': { version: '1.0.0' }, 'node_modules/@corp/x': { version: '1.0.0' } } })
+  const add = (dir: string, files: Record<string, string>) => {
+    mkdirSync(join(root, dir), { recursive: true })
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(root, dir, name), text)
+  }
+  add('both', { 'package.json': '{"packageManager":"pnpm@10.0.0"}', 'package-lock.json': npm, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+  add('scoped', { 'package.json': '{}', 'package-lock.json': npm, '.npmrc': '@corp:registry=https://npm.corp.example/\n' })
+  add('private', { 'package.json': '{}', 'package-lock.json': npm, '.npmrc': 'registry=https://npm.corp.example/\n' })
+  add('scoped/node_modules/dep', { 'package.json': '{}', 'package-lock.json': npm })
+  add('yarn', { 'package.json': '{}', 'yarn.lock': '' })
+  const { projects, warnings } = findProjects(root)
+  assert.deepEqual(projects.map((p) => [p.dir.split('/').at(-1), p.manager, p.deps.map((d) => d.name)]).sort(), [['both', 'pnpm', []], ['scoped', 'npm', ['a']]])
+  assert.equal(warnings.length, 3)
 })

@@ -122,28 +122,32 @@ async function resolveLatest(name: string): Promise<Tool> {
   }
 }
 
-async function vulnsIn(tools: Tool[]): Promise<Map<string, string | undefined>[]> {
-  const deps = [...new Map(tools.flatMap((t) => [t, ...t.deps]).map((d) => [`${d.name}@${d.version}`, d])).values()]
+/** For each list of packages: every vulnerability id, and the first package it was found in. */
+export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
+  const key = (d: Dep) => `${d.name}@${d.version}`
+  const deps = [...new Map(lists.flat().map((d) => [key(d), d])).values()]
   const ids = await vulnIds(deps.map(({ name, version }) => ({ ecosystem: 'npm', name, version })))
-  const byDep = new Map(deps.map((d, i) => [`${d.name}@${d.version}`, ids[i]]))
-  return tools.map((tool) => {
-    const found = new Map<string, string | undefined>()
-    for (const d of [tool, ...tool.deps]) {
-      for (const id of byDep.get(`${d.name}@${d.version}`)!) if (!found.has(id)) found.set(id, d === tool ? undefined : `${d.name} ${d.version}`)
-    }
+  const byDep = new Map(deps.map((d, i) => [key(d), ids[i]]))
+  return lists.map((list) => {
+    const found = new Map<string, Dep>()
+    for (const d of list) for (const id of byDep.get(key(d))!) if (!found.has(id)) found.set(id, d)
     return found
   })
 }
 
+/** Scopes you've pointed at another registry: their package names never leave the machine. */
+export async function privateScopes(): Promise<string[]> {
+  const { stdout } = await run('npm', ['config', 'list', '--json'])
+  return Object.keys(JSON.parse(stdout) as object).flatMap((key) => (/^@.+:registry$/.test(key) ? [`${key.split(':')[0]}/`] : []))
+}
+
 export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: string[] }> {
-  const [root, config] = await Promise.all([run('npm', ['root', '-g']), run('npm', ['config', 'list', '--json'])])
-  // Packages from a private registry are nobody else's business, so their names never leave the machine.
-  const privateScopes = Object.keys(JSON.parse(config.stdout) as object).flatMap((key) => (/^@.+:registry$/.test(key) ? [`${key.split(':')[0]}/`] : []))
-  const isPrivate = (d: Dep) => privateScopes.some((scope) => d.name.startsWith(scope))
+  const [root, scopes] = await Promise.all([run('npm', ['root', '-g']), privateScopes()])
+  const isPrivate = (d: Dep) => scopes.some((scope) => d.name.startsWith(scope))
   const all = readTools(root.stdout.trim())
   const tools = all.filter((t) => !isPrivate(t)).map((t) => ({ ...t, deps: t.deps.filter((d) => !isPrivate(d)) }))
 
-  const before = await vulnsIn(tools)
+  const before = await vulnsIn(tools.map((t) => [t, ...t.deps]))
   const hit = tools.flatMap((tool, i) => (before[i].size > 0 ? [{ tool, vulns: before[i] }] : []))
   const warnings: string[] = []
   const latest = await Promise.all(
@@ -155,7 +159,7 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
     ),
   )
   const resolved = latest.filter((t) => t !== null)
-  const after = new Map((await vulnsIn(resolved)).map((ids, i) => [resolved[i].name, ids]))
+  const after = new Map((await vulnsIn(resolved.map((t) => [t, ...t.deps]))).map((ids, i) => [resolved[i].name, ids]))
 
   const packages = hit.map(({ tool, vulns }, i): Package => {
     const target = latest[i]
@@ -164,7 +168,7 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
       name: tool.name,
       from: tool.version,
       to,
-      vulns: [...vulns].map(([id, inside]): Vuln => ({ id, inside, fixed: to !== null && !after.get(tool.name)!.has(id) })),
+      vulns: [...vulns].map(([id, d]): Vuln => ({ id, inside: d === tool ? undefined : `${d.name} ${d.version}`, fixed: to !== null && !after.get(tool.name)!.has(id) })),
       command: 'active',
       requested: true,
       usedBy: [],
