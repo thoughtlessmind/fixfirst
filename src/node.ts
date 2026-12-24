@@ -149,6 +149,11 @@ export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
 export const newIn = (after: Map<string, Dep>, before: Map<string, Dep>) =>
   [...after].filter(([id]) => !before.has(id)).map(([id, d]) => ({ id, inside: `${d.name} ${d.version}` }))
 
+/** OSV's MAL- ids mark packages that are malicious, not just vulnerable. */
+export function malwareIn(after: Map<string, Dep>): { id: string; inside: string } | undefined {
+  return newIn(after, new Map()).find((v) => v.id.startsWith('MAL-'))
+}
+
 export const PRIVATE_DEFAULT = "your npm settings use a private registry, so package names shouldn't be sent out"
 
 /** Scopes you've pointed at a private registry never leave the machine. With a private default, nothing can. */
@@ -165,9 +170,11 @@ export async function pnpmRegistries(): Promise<{ isDefaultPublic: boolean; scop
     if (isPnpmMissing(error)) return '{}'
     throw error
   })
-  const { registry, registries = {} } = JSON.parse(text) as Config
+  const { registry, registries = {}, ...rest } = JSON.parse(text) as Config
   // Older versions map a scope to its address; newer ones map an address to its scopes, with "@" for the default.
   const all = Object.entries(registries).flatMap(([key, value]) => (typeof value === 'string' ? [[key, value]] : (value.scopes ?? []).map((scope) => [scope, key])))
+  // pnpm 10 lists them the way npm does.
+  for (const [key, url] of Object.entries(rest)) if (/^@.+:registry$/.test(key)) all.push([key.split(':')[0], String(url)])
   const isDefault = (scope: string) => scope === 'default' || scope === '@'
   const hidden = all.filter(([, url]) => !isPublicRegistry(url)).map(([scope]) => scope)
   return { isDefaultPublic: (!registry || isPublicRegistry(registry)) && !hidden.some(isDefault), scopes: hidden.map((scope) => `${scope}/`) }
@@ -197,8 +204,8 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
   const packages = hit.map(({ tool, vulns }, i): Package => {
     const target = latest[i]
     const adds = target ? newIn(after.get(tool.name)!, vulns) : []
-    const bad = adds.find((v) => v.id.startsWith('MAL-'))
-    if (bad) warnings.push(`Don't upgrade ${tool.name} to ${target!.version}: ${bad.inside} is listed as malicious (${bad.id})`)
+    const bad = target && malwareIn(after.get(tool.name)!)
+    if (bad) warnings.push(`Don't upgrade ${tool.name} to ${target!.version}: that would install ${bad.inside}, which is listed as malicious (${bad.id})`)
     const to = target && !bad && target.version !== tool.version ? target.version : null
     return {
       name: tool.name,

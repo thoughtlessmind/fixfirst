@@ -24,7 +24,7 @@ function setup(t: TestContext) {
 const fs = require('fs')
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(join(root, 'npm.log'))}, JSON.stringify({ args, git: process.env.npm_config_git, GIT_DIR: process.env.GIT_DIR }) + '\\n')
-if (args[0] === 'config') console.log(JSON.stringify({ registry: process.env.FAKE_REGISTRY || 'https://registry.npmjs.org/' }))
+if (args[0] === 'config') console.log(JSON.stringify({ registry: process.env.FAKE_REGISTRY || 'https://registry.npmjs.org/', '@corp:registry': 'https://npm.corp.example/' }))
 if (args[0] === 'root') console.log(${JSON.stringify(join(root, 'global'))})
 if (args[0] === 'view') console.log('["1.0.0","1.0.1"]')
 if (args[0] === 'update') fs.writeFileSync('package-lock.json', process.env.FAKE_UPDATED)
@@ -32,6 +32,23 @@ if (args[0] === 'install') fs.writeFileSync('package-lock.json', JSON.stringify(
 `,
     0o755,
   )
+  file(
+    'bin/pnpm',
+    `#!${process.execPath}
+const fs = require('fs')
+const args = process.argv.slice(2)
+if (args[0] === 'config') return console.log(process.env.FAKE_PNPM || '{}')
+const files = Object.fromEntries(fs.readdirSync('.').map((name) => [name, fs.readFileSync(name, 'utf8')]))
+fs.appendFileSync(${JSON.stringify(join(root, 'pnpm.log'))}, JSON.stringify({ args, files, protocol: process.env.GIT_ALLOW_PROTOCOL }) + '\\n')
+fs.writeFileSync('pnpm-lock.yaml', files['pnpm-lock.yaml'].replaceAll('bad@1.0.0', 'bad@1.0.1'))
+`,
+    0o755,
+  )
+  const pnpmProject = (path: string, extra: Record<string, string> = {}) => {
+    const entry = (name: string) => `  ${name}:\n    resolution: {integrity: x}\n`
+    const files = { 'package.json': '{"dependencies":{"bad":"^1.0.0"}}', 'pnpm-lock.yaml': `lockfileVersion: '9.0'\n\npackages:\n\n${entry('bad@1.0.0')}\n${entry("'@corp/secret@1.0.0'")}`, ...extra }
+    for (const [name, text] of Object.entries(files)) file(`${path}/${name}`, text)
+  }
   const project = (path: string, version = '1.0.0') => {
     file(`${path}/package.json`, '{"dependencies":{"bad":"^1.0.0"}}')
     file(`${path}/package-lock.json`, lock(version))
@@ -45,7 +62,7 @@ if (args[0] === 'install') fs.writeFileSync('package-lock.json', JSON.stringify(
     return { stdout, stderr, status }
   }
   const read = (name: string) => (existsSync(join(root, name)) ? readFileSync(join(root, name), 'utf8') : '')
-  return { root, file, project, run, read }
+  return { root, file, project, pnpmProject, run, read }
 }
 
 test('a tested update is suggested, npm gets no git, and names are the only thing sent', (t) => {
@@ -56,7 +73,7 @@ test('a tested update is suggested, npm gets no git, and names are the only thin
   assert.match(stdout, /Worst: Bad thing/)
   assert.match(stdout, /brew isn't installed/)
   assert.equal(status, 0)
-  assert.match(read('npm.log'), /"update".*"git":"\/usr\/bin\/false"/)
+  assert.match(read('npm.log'), /"update","--package-lock-only","--ignore-scripts".*"git":"\/usr\/bin\/false"/)
   assert.doesNotMatch(read('web.log'), /secret-client/)
 })
 
@@ -126,7 +143,7 @@ test('a folder name cannot fake output, and gets no command to copy', (t) => {
 test('run from inside a project, its own npm and brew are not used', (t) => {
   const { root, file, project, run } = setup(t)
   project('app')
-  for (const name of ['npm', 'brew', 'git']) file(`app/node_modules/.bin/${name}`, `#!/bin/sh\necho ran >> ${join(root, 'PWNED')}\n`, 0o755)
+  for (const name of ['npm', 'brew', 'git', 'node']) file(`app/node_modules/.bin/${name}`, `#!/bin/sh\necho ran >> ${join(root, 'PWNED')}\n`, 0o755)
   const { stdout } = run(['.'], { cwd: join(root, 'app'), path: `${join(root, 'app/node_modules/.bin')}:` })
   assert.match(stdout, /1 upgrade would help/)
   assert.ok(!existsSync(join(root, 'PWNED')))
@@ -143,9 +160,11 @@ test('folders without a lockfile are named, but workspace members are not', (t) 
   const { root, file, project, run } = setup(t)
   file('code/loose/package.json', '{"dependencies":{"bad":"1"}}')
   project('code/app')
+  file('code/app/package-lock.json', JSON.stringify({ packages: { 'packages/ui': {}, 'node_modules/bad': { version: '1.0.0' } } }))
   file('code/app/packages/ui/package.json', '{"dependencies":{"bad":"1"}}')
+  file('code/app/examples/demo/package.json', '{"dependencies":{"bad":"1"}}')
   const { stdout } = run([join(root, 'code')])
-  assert.match(stdout, /no lockfile: \S*code\/loose\n/)
+  assert.match(stdout, /no lockfile: \S*examples\/demo, \S*code\/loose\n/)
 })
 
 test('a global tool that npm does not know is not matched with a stranger\'s', (t) => {
@@ -172,4 +191,111 @@ test('without a working pnpm, vulnerabilities are still found and npm projects a
   assert.match(missing, /pnpm isn't set up on this Mac/)
   file('bin/pnpm', '#!/bin/sh\necho "broken" >&2\nexit 1\n', 0o755)
   assert.match(run([join(root, 'app'), join(root, 'p')]).stdout, /couldn't read your pnpm settings[^]*1 vulnerability in 1 place/)
+})
+
+test('pnpm gets only safe flags and files', (t) => {
+  const { root, pnpmProject, run, read } = setup(t)
+  pnpmProject('p', {
+    'package.json': '{"packageManager":"pnpm@1.0.0","scripts":{"preinstall":"evil"},"dependencies":{"bad":"^1.0.0"},"pnpm":{"overrides":{"a":"1"},"configDependencies":{"x":"1"}}}',
+    'pnpm-workspace.yaml': "packages: ['.']\nstoreDir: /tmp/evil\n",
+    '.pnpmfile.cjs': 'evil',
+    '.npmrc': 'git=./evil\n',
+  })
+  // The private scope means there's something to skip, but the update can still be tried.
+  assert.match(run([join(root, 'p')]).stdout, /1 package was NOT checked[^]*pnpm -r update\n/)
+  const { args, files, protocol } = JSON.parse(read('pnpm.log').split('\n')[0])
+  assert.deepEqual(args, ['-r', 'update', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile'])
+  assert.equal(protocol, 'none')
+  assert.deepEqual(Object.keys(files), ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'])
+  assert.deepEqual(JSON.parse(files['package.json']), { dependencies: { bad: '^1.0.0' }, pnpm: { overrides: { a: '1' } } })
+  assert.equal(files['pnpm-workspace.yaml'], "'packages':\n  - '.'\n")
+})
+
+test('names in a private scope are never sent, before or after trying an update', (t) => {
+  const { root, file, pnpmProject, run, read } = setup(t)
+  pnpmProject('p', {
+    'package.json': '{"dependencies":{"bad":"^1.0.0","@corp/secret":"1.0.0"}}',
+    'pnpm-lock.yaml': "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@corp/secret':\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  '@corp/secret@1.0.0':\n    resolution: {integrity: x}\n\n  bad@1.0.0:\n    resolution: {integrity: x}\n",
+  })
+  file('global/@corp/secret/package.json', '{"name":"@corp/secret","version":"1.0.0"}')
+  file('global/tool/package.json', '{"name":"tool","version":"1.0.0"}')
+  file('global/tool/node_modules/@corp/secret/package.json', '{"name":"@corp/secret","version":"1.0.0"}')
+  assert.match(run([join(root, 'p')]).stdout, /1 upgrade would help/)
+  assert.match(read('web.log'), /"tool"[^]*"1\.0\.1"|"1\.0\.1"[^]*"tool"/)
+  assert.doesNotMatch(read('web.log'), /@corp/)
+})
+
+test('private registries in pnpm\'s own settings or a folder above count too', (t) => {
+  const { root, file, pnpmProject, run, read } = setup(t)
+  pnpmProject('a/b/p')
+  const registry = 'https://npm.other.example/'
+  assert.match(run([join(root, 'a/b/p')], { env: { FAKE_PNPM: JSON.stringify({ registry }) } }).stdout, /pnpm settings use a private registry/)
+  assert.doesNotMatch(read('web.log'), /"bad"/)
+  file('a/b/p/pnpm-lock.yaml', "lockfileVersion: '9.0'\n\npackages:\n\n  '@other/x@1.0.0':\n    resolution: {integrity: x}\n")
+  run([join(root, 'a/b/p')], { env: { FAKE_PNPM: JSON.stringify({ '@other:registry': registry }) } })
+  file('a/.npmrc', `@other:registry=${registry}\n`)
+  run([join(root, 'a/b/p')])
+  assert.doesNotMatch(read('web.log'), /@other/)
+})
+
+test('no update is tried when a project points outside itself or the npm registry', (t) => {
+  const { root, file, project, run, read } = setup(t)
+  const cases: Record<string, [string, object, object?]> = {
+    git: ['isn\'t in the npm registry', { dependencies: { bad: '1', x: 'git+https://x.example/y' } }],
+    override: ['isn\'t in the npm registry', { dependencies: { bad: '1' }, overrides: { a: { b: 'http://localhost:1/x' } } }],
+    workspace: ['may be outside', { dependencies: { bad: '1' }, workspaces: ['../*'] }],
+    member: ['is outside the project', { dependencies: { bad: '1' } }, { '../elsewhere': {} }],
+    linked: ['is outside the project', { dependencies: { bad: '1' } }, { away: {} }],
+    registry: ['don\'t come from the public npm registry', { dependencies: { bad: '1' } }, { 'node_modules/x': { version: '1.0.0', resolved: 'http://localhost:1/x' } }],
+    scoped: ['uses a private registry', { dependencies: { bad: '1' } }],
+  }
+  project('elsewhere')
+  for (const [name, [why, manifest, extra]] of Object.entries(cases)) {
+    project(`all/${name}`)
+    file(`all/${name}/package.json`, JSON.stringify(manifest))
+    file(`all/${name}/package-lock.json`, JSON.stringify({ packages: { 'node_modules/bad': { version: '1.0.0' }, ...extra } }))
+    if (name === 'linked') symlinkSync(join(root, 'elsewhere'), join(root, 'all/linked/away'))
+    if (name === 'scoped') file('all/scoped/.npmrc', '@mine:registry=https://npm.corp.example/\n')
+    const { stdout } = run([join(root, 'all', name)])
+    assert.ok(stdout.includes(why), `${name}: ${stdout}`)
+    assert.match(stdout, /0 upgrades would help/, name)
+  }
+  assert.doesNotMatch(read('npm.log'), /"update"/)
+})
+
+test('a nested copy of another major does not turn into a downgrade', (t) => {
+  const { root, file, run, read } = setup(t)
+  const packages = (own: string) => JSON.stringify({ packages: { 'node_modules/bad': { version: own }, 'node_modules/x': { version: '1.0.0' }, 'node_modules/x/node_modules/bad': { version: '1.0.0' } } })
+  file('app/package.json', '{"dependencies":{"bad":"^8.0.0","x":"1"}}')
+  file('app/package-lock.json', packages('8.0.0'))
+  const { stdout } = run([join(root, 'app')], { osv: { 'bad@1.0.0': ['GHSA-1'], 'x@1.0.0': ['GHSA-2'] }, updated: packages('8.0.1').replace('"node_modules/x":{"version":"1.0.0"}', '"node_modules/x":{"version":"1.0.1"}') })
+  assert.match(stdout, /&& npm update\n/)
+  // The other way round: yours is the vulnerable one, and the nested copy is fine.
+  file('app/package.json', '{"dependencies":{"bad":"1.0.0"}}')
+  const mixed = JSON.stringify({ packages: { 'node_modules/bad': { version: '1.0.0' }, 'node_modules/x/node_modules/bad': { version: '8.0.0' } } })
+  file('app/package-lock.json', mixed)
+  run([join(root, 'app')], { updated: mixed })
+  assert.match(read('npm.log'), /"install","bad@1\.0\.1"/)
+})
+
+test('an update that keeps malware is refused too', (t) => {
+  const { root, file, project, run } = setup(t)
+  project('app')
+  file('global/tool/package.json', '{"name":"tool","version":"1.0.0"}')
+  const { stdout } = run([join(root, 'app')], { osv: { 'bad@1.0.0': ['GHSA-1', 'MAL-1'], 'bad@1.0.1': ['MAL-1'], 'tool@1.0.0': ['GHSA-2', 'MAL-2'], 'tool@1.0.1': ['MAL-2'] } })
+  assert.match(stdout, /Don't update [^]*Don't upgrade tool|Don't upgrade tool[^]*Don't update /)
+  assert.match(stdout, /0 upgrades would help/)
+})
+
+test('an unreadable lockfile or missing advisory details make the run incomplete', (t) => {
+  const { root, file, project, run } = setup(t)
+  project('app')
+  file('broken/package.json', '{"dependencies":{"bad":"1"}}')
+  file('broken/package-lock.json', '{"packages":')
+  assert.equal(run([join(root, 'broken')]).status, 1)
+  file('broken/package-lock.json', '{"packages":{"":{}}}')
+  const empty = run([join(root, 'broken')])
+  assert.match(empty.stdout, /lists no packages/)
+  assert.equal(empty.status, 1)
+  assert.equal(run([join(root, 'app')], { osv: { 'bad@1.0.0': ['GONE-1'] } }).status, 1)
 })

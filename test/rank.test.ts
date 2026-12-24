@@ -10,6 +10,7 @@ import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
 import { cdTarget, findProjects, isFromRegistry, mergeCopies, projectScopes, readNpmLock, readPnpmLock, safeBump, safeWorkspace } from '../src/projects.ts'
 import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
 import { safeEnv } from '../src/run.ts'
+import { parseYaml, toYaml } from '../src/yaml.ts'
 import { isMajorJump, rank, type OsvRecord, type Package, type Vuln } from '../src/rank.ts'
 
 const vuln = (id: string, over: Partial<Vuln> = {}): Vuln => ({ id, fixed: true, severity: 'HIGH', summary: id, ...over })
@@ -148,6 +149,7 @@ test('readNpmLock keeps public packages only', () => {
   }
   assert.deepEqual(readNpmLock(JSON.stringify(lock)), {
     deps: [{ name: 'a', version: '1.0.0', dev: false }, { name: '@s/b', version: '2.0.0', dev: true }, { name: 'real', version: '3.0.0', dev: false }],
+    direct: new Set(['a@1.0.0']),
     members: ['packages/ui'],
     skipped: ['secret'],
   })
@@ -347,9 +349,8 @@ test('only npm registry dependencies are fetched while trying an update', () => 
 
 test('a workspace file can pick versions, but not where pnpm writes or what it fetches', () => {
   const safe = safeWorkspace("packages:\n- 'apps/*' # apps / libs\nstoreDir: /tmp/evil\ncatalogs:\n  react18:\n    react: ^18.0.0\n'cacheDir': /tmp/evil\npnpmfile: ./x.cjs\n")
-  assert.equal(safe, "packages:\n- 'apps/*' # apps / libs\ncatalogs:\n  react18:\n    react: ^18.0.0\n")
-  assert.doesNotMatch(safeWorkspace('packages: []\u2028storeDir: /tmp/evil\n'), /storeDir/)
-  for (const bad of ["packages: ['../../secret']\n", 'overrides:\n  a: http://localhost:1/x\n', 'catalog:\n  a:\n    someone/repo\n']) assert.throws(() => safeWorkspace(bad), /outside the project|isn't in the npm registry/, bad)
+  assert.deepEqual(parseYaml(safe), { packages: ['apps/*'], catalogs: { react18: { react: '^18.0.0' } } })
+  for (const bad of ["packages: ['../../secret']\n", 'overrides:\n  a: http://localhost:1/x\n', 'catalog:\n  a:\n    someone/repo\n', 'packages: ["\\x2e\\x2e/x"]\n', "packages: ['.{.,x}/y']\n", 'overrides:\n  a: "http\\x3a//x"\n', 'overrides:\n  a: !!str http://x\n', 'overrides:\n  a: &b http://x\n', 'packages: []\u2028storeDir: /x\n', '? packages\n: [x]\n']) assert.throws(() => safeWorkspace(bad), /outside the project|isn't in the npm registry|can't read/, bad)
 })
 
 test('the cd command works in a shell when a folder has spaces and quotes', (t) => {
@@ -370,4 +371,57 @@ test('a fix is not claimed when the advisory has no list of affected versions', 
   const ranges = [{ events: [{ fixed: '5.0.0' }] }]
   assert.equal(isFixedBy(finding, '2.0.0', { id: 'X', affected: [{ ranges }] }), false)
   assert.equal(isFixedBy(finding, '5.0.0', { id: 'X', affected: [{ ranges, versions: ['v1.0.0', 'v2.0.0'] }] }), true)
+})
+
+test('parseYaml reads what people write in a workspace file', () => {
+  const text = `# see: https://example.com/registry
+packages:
+- "."   # root
+- 'packages/*'
+- '!**/test/**'
+
+catalog: {react: ^18.0.0, '@s/x': "1 || 2"}
+overrides:
+  foo>bar: npm:baz@1
+  it's: 1.2.3
+allowBuilds: { esbuild: true }
+list: [
+  a,
+  b, # last
+]
+registries:
+  https://npm.pkg.github.com/:
+    scopes: ['@me']
+minimumReleaseAge: 1440
+empty:
+`
+  assert.deepEqual(parseYaml(text), {
+    packages: ['.', 'packages/*', '!**/test/**'],
+    catalog: { react: '^18.0.0', '@s/x': '1 || 2' },
+    overrides: { 'foo>bar': 'npm:baz@1', "it's": '1.2.3' },
+    allowBuilds: { esbuild: true },
+    list: ['a', 'b'],
+    registries: { 'https://npm.pkg.github.com/': { scopes: ['@me'] } },
+    minimumReleaseAge: 1440,
+    empty: null,
+  })
+  assert.deepEqual(parseYaml(toYaml(parseYaml(text)).trimStart()), parseYaml(text))
+  for (const bad of ['a: 1\na: 2\n', 'a: |\n  x\n', 'a: *b\n', 'a: b: c\n', 'a: b\n  c\n', '<<: {a: 1}\n', 'a: 1\n---\nb: 2\n', 'a: "x\n', 'a: {b: 1\n']) assert.throws(() => parseYaml(bad), /can't read/, bad)
+})
+
+test('registry settings are told apart from words that look like them', () => {
+  assert.deepEqual(projectScopes('', "packages: ['packages/registry']\ncatalog:\n  registry-url: ^1.0.0\n"), [])
+  const both = "registries:\n  https://registry.npmjs.org/:\n    scopes: ['@']\n  https://npm.pkg.github.com/:\n    scopes: ['@me']\n"
+  assert.deepEqual(projectScopes('', both), ['@me/'])
+  assert.equal(projectScopes('', 'a: *b\nregistry: https://npm.corp.example\n'), null)
+})
+
+test('a lockfile that hides packages is not an empty one', () => {
+  const packages = "\n  a@1.0.0:\n    resolution: {integrity: x}\n"
+  for (const header of ['packages: ', 'packages: # x', '"packages":']) assert.equal(readPnpmLock(`lockfileVersion: '9.0'\n\n${header}\n${packages}`).deps.length, 1, header)
+  const odd = "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: x, \"tarball\": 'http://localhost/x'}\n\n  b@file:packages/b:\n    resolution: {directory: packages/b, type: directory}\n"
+  assert.deepEqual(readPnpmLock(odd).skipped, ['a'])
+  const npm = { packages: { 'node_modules/a': { resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' }, 'node_modules/b': { version: '1.0.0', link: true } } }
+  assert.deepEqual(readNpmLock(JSON.stringify(npm)).skipped, ['a', 'b'])
+  assert.throws(() => readNpmLock('{"packages":{},"dependencies":{"a":{}}}'), /old npm 6/)
 })

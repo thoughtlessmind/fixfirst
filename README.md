@@ -44,7 +44,7 @@ compare against the newest versions.
 | `--json` | Prints everything as JSON |
 | `--version`, `--help` | Shows the version or the help |
 
-It exits with 1 when part of the scan failed, for example with no internet. Finding vulnerabilities
+It exits with 1 when part of the scan failed, for example with no internet or a broken lockfile. Finding vulnerabilities
 is not a failure, so that alone exits with 0.
 
 ## What it checks
@@ -85,6 +85,7 @@ It also has these limits:
   member package.
 - It won't try updates for projects with dependencies from git, web addresses or a private registry. It
   still lists their vulnerabilities.
+- If a `pnpm-workspace.yaml` uses YAML features such as anchors or escapes, no update is tried.
 - Projects need a lockfile: `package-lock.json`, or `pnpm-lock.yaml` from pnpm 9 or newer.
 - Local edits are spotted in skills, but not in Claude Code plugins, which don't record a fingerprint.
 - Vulnerabilities whose title says "on Windows" and no other system are counted but not ranked.
