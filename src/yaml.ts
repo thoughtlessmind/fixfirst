@@ -1,11 +1,11 @@
 export type Yaml = string | number | boolean | null | Yaml[] | { [key: string]: Yaml }
 
 /**
- * Reads the plain YAML people write in pnpm-workspace.yaml, and throws on the rest: escapes, anchors, tags, block text.
- * Being strict is the point. A stranger's file must never mean one thing to our checks and another to pnpm.
+ * Reads the plain YAML people write in pnpm-workspace.yaml and .yarnrc.yml, and throws on the rest: escapes, anchors, tags, block text.
+ * Being strict is the point. A stranger's file must never mean one thing to our checks and another to pnpm or Yarn.
  */
-export function parseYaml(text: string): Yaml {
-  const unsupported = (what: string) => new Error(`its pnpm-workspace.yaml has something fixfirst can't read: ${what.trim().slice(0, 60)}`)
+export function parseYaml(text: string, file = 'pnpm-workspace.yaml'): Yaml {
+  const unsupported = (what: string) => new Error(`its ${file} has something fixfirst can't read: ${what.trim().slice(0, 60)}`)
   const lines = text.replace(/^\ufeff/, '').split(/\r?\n/).map(withoutComment).filter((line) => line.trim())
   if (lines.length > 5000) throw unsupported('more than 5,000 lines')
   if (/^--- *$/.test(lines[0] ?? '')) lines.shift()

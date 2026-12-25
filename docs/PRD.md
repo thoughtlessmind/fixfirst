@@ -49,7 +49,7 @@ It isn't for security teams who manage many laptops, or for people who don't use
 
 1. **Short.** Five fixes by default, one per upgrade.
 2. **Honest.** Never call an upgrade a fix without checking. Always say what wasn't checked.
-3. **Read-only.** It never upgrades anything or changes a project.
+3. **Read-only.** It never upgrades anything or changes a project. It only writes its own files, in `~/.config/fixfirst`.
 4. **Private.** No telemetry. Say exactly what is sent and where.
 5. **Safe on untrusted code.** Scanning never runs a project's or a skill's code, and never follows a
    skill's instructions.
@@ -61,9 +61,9 @@ It isn't for security teams who manage many laptops, or for people who don't use
 | Homebrew | Finds vulnerabilities, checks each upgrade clears them, shows what depends on the package |
 | Node.js | Checks every copy on your PATH, and moves off versions that are out of support |
 | Global npm tools | Checks each tool and everything bundled inside it |
-| Projects | Checks npm and pnpm lockfiles, and tests the suggested update on a temporary copy |
+| Projects | Checks npm, pnpm, Yarn and Bun lockfiles, and tests the suggested update on a temporary copy |
 | Ranking | Known exploited first, then severity, then whether you use it, then how long it's been public |
-| Output | Top five, `--all`, `--json` |
+| Output | Top five, `--all`, `--json`, what changed since the last scan, and an ignore list |
 
 It has 16 passing tests and three local commits. Nothing is published.
 
@@ -130,7 +130,7 @@ Claude's estimate for all six: about two hours, including slow scans.
 - MCP servers and editor extensions
 - A Mac app, background scans or notifications
 - Team features
-- Yarn, Bun, Python, Rust or Go projects
+- Python, Rust or Go projects
 - Mac apps, including Homebrew casks
 - Node copies that aren't on your PATH
 - Suggesting major version upgrades for projects

@@ -38,6 +38,8 @@
     "homebrew",
     "npm",
     "pnpm",
+    "yarn",
+    "bun",
     "macos"
   ]
 }

@@ -67,6 +67,7 @@ export type Fix = Omit<Package, 'vulns' | 'to' | 'adds' | 'remove' | 'untested' 
   /** The dependencies the remaining ones are in. */
   remainingIn: string[]
   worst: string | null
+  worstId: string
   /** How many of the fixed ones are only in development dependencies. */
   devFixes: number
   /** True when the worst ones are all development-only. */
@@ -174,6 +175,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         remaining: left.map((v) => v.id),
         remainingIn: inside(left),
         worst: cleared[0].title,
+        worstId: cleared[0].id,
         devFixes: cleared.filter((v) => v.dev).length,
         devOnly: cleared[0].dev,
         daysKnown: dates.length ? Math.floor((now.getTime() - Math.min(...dates)) / 86_400_000) : null,

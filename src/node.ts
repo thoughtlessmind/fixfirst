@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { getJson, vulnIds, type Query } from './osv.ts'
 import { isMalware, type Package, type Vuln } from './rank.ts'
-import { isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde, whyNot, type Warning } from './run.ts'
+import { isLookupFailure, isToolMissing, isPublicRegistry, run, tilde, whyNot, type Warning } from './run.ts'
 
 type Release = { version: string; lts: string | false }
 type Schedule = Record<string, { end: string }>
@@ -100,6 +100,11 @@ export async function scanNode(now: Date): Promise<{ packages: Package[]; warnin
 export const isPackage = (name: unknown, version: unknown) =>
   typeof name === 'string' && typeof version === 'string' && /^(@[\w.~-]+\/)?[\w.~-]+$/.test(name) && /^\d+\.\d+\.\d+[\w.+-]*$/.test(version)
 
+export function checked(name: string, version: string, dev: boolean): Dep {
+  if (!isPackage(name, version)) throw new Error('its lockfile has a package name or version that npm would never write')
+  return { name, version, dev }
+}
+
 /** Global packages and everything bundled inside them. Linked local projects are left out. */
 export function readTools(root: string): Tool[] {
   const children = (dir: string): string[] =>
@@ -184,7 +189,7 @@ export async function npmRegistries(): Promise<{ isDefaultPublic: boolean; scope
 export async function pnpmRegistries(): Promise<{ isDefaultPublic: boolean; scopes: string[] }> {
   type Config = { registry?: string; registries?: Record<string, string | { scopes?: string[] }> }
   const text = await run('pnpm', ['config', 'list', '--json']).catch((error: Error) => {
-    if (isPnpmMissing(error)) return '{}'
+    if (isToolMissing(error)) return '{}'
     throw error
   })
   const { registry, registries = {}, ...rest } = JSON.parse(text) as Config

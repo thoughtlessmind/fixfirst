@@ -45,6 +45,23 @@ fs.writeFileSync('pnpm-lock.yaml', files['pnpm-lock.yaml'].replaceAll('bad@1.0.0
 `,
     0o755,
   )
+  for (const name of ['yarn', 'bun']) {
+    file(
+      `bin/${name}`,
+      `#!${process.execPath}
+const fs = require('fs')
+const args = process.argv.slice(2)
+if (args[0] === '--version') return console.log(process.env.FAKE_YARN || '4.0.0')
+try { require('child_process').execFileSync('/usr/bin/touch', [${JSON.stringify(join(root, 'PWNED'))}]) } catch {}
+if (process.env.FAKE_FAIL?.startsWith(args[0] + ' ')) { console.log(process.env.FAKE_FAIL.slice(args[0].length + 1)); process.exit(1) }
+const lock = fs.existsSync('yarn.lock') ? 'yarn.lock' : 'bun.lock'
+const files = Object.fromEntries(fs.readdirSync('.').filter((name) => name !== 'packages').map((name) => [name, fs.readFileSync(name, 'utf8')]))
+fs.appendFileSync(${JSON.stringify(join(root, name))} + '.log', JSON.stringify({ args, files }) + '\\n')
+if (args[0] !== process.env.FAKE_STUCK) fs.writeFileSync(lock, files[lock].replaceAll('1.0.0', '1.0.1'))
+`,
+      0o755,
+    )
+  }
   const pnpmProject = (path: string, extra: Record<string, string> = {}) => {
     const entry = (name: string) => `  ${name}:\n    resolution: {integrity: x}\n`
     const files = { 'package.json': '{"dependencies":{"bad":"^1.0.0"}}', 'pnpm-lock.yaml': `lockfileVersion: '9.0'\n\npackages:\n\n${entry('bad@1.0.0')}\n${entry("'@corp/secret@1.0.0'")}`, ...extra }
@@ -344,10 +361,10 @@ test('warnings with the same reason share a line, and --all and --json name ever
   const { root, file, run } = setup(t)
   for (const n of [1, 2, 3, 4, 5]) {
     file(`code/y${n}/package.json`, '{"dependencies":{"bad":"1"}}')
-    file(`code/y${n}/yarn.lock`, '')
+    file(`code/y${n}/npm-shrinkwrap.json`, '')
   }
   const code = join(root, 'code')
-  assert.match(run([code]).stdout, /^Warning: \S*y1, \S*y2, \S*y3 and 2 more \(--all lists them\) were NOT checked: fixfirst can't read yarn\.lock yet$/m)
+  assert.match(run([code]).stdout, /^Warning: \S*y1, \S*y2, \S*y3 and 2 more \(--all lists them\) were NOT checked: fixfirst can't read npm-shrinkwrap\.json yet$/m)
   assert.match(run([code, '--all']).stdout, /y4, \S*y5 were NOT checked/)
   const { warnings } = JSON.parse(run([code, '--json']).stdout) as { warnings: string[] }
   assert.equal(warnings.filter((w) => /y\d was NOT checked/.test(w)).length, 5)
@@ -367,6 +384,116 @@ test('an old Homebrew gets told what to do', (t) => {
   const { stdout, status } = run([])
   assert.match(stdout, /Homebrew NOT checked: it needs Homebrew 7 or newer\. Run "brew update"/)
   assert.equal(status, 1)
+})
+
+const LOCKS = {
+  modern: ['yarn.lock', '__metadata:\n  version: 8\n\n"bad@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "bad@npm:1.0.0"\n'],
+  classic: ['yarn.lock', '# yarn lockfile v1\n\nbad@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/bad/-/bad-1.0.0.tgz#x"\n'],
+  bun: ['bun.lock', '{"lockfileVersion":1,"workspaces":{"":{"name":"p","dependencies":{"bad":"^1.0.0",},},},"packages":{"bad":["bad@1.0.0","",{},"sha512-x=="],}}'],
+} as const
+
+test('Yarn and Bun updates are tried with safe flags and files, and cannot start programs', (t) => {
+  const { root, file, run, read } = setup(t)
+  const cases = [
+    ['modern', 'yarn', "yarn up -R '**'", ['up', '-R', '**', '--mode=update-lockfile'], '4.0.0'],
+    ['classic', 'yarn', 'yarn upgrade', ['upgrade', '--ignore-scripts', '--non-interactive'], '1.22.22'],
+    ['bun', 'bun', 'bun update', ['update', '--lockfile-only', '--ignore-scripts'], ''],
+  ] as const
+  for (const [kind, tool, command, args, version] of cases) {
+    const [name, text] = LOCKS[kind]
+    file(`${kind}/package.json`, '{"packageManager":"yarn@https://evil.example/yarn.js","scripts":{"preinstall":"evil"},"dependencies":{"bad":"^1.0.0"}}')
+    file(`${kind}/${name}`, text)
+    file(`${kind}/.yarnrc.yml`, 'yarnPath: evil.cjs\nplugins:\n  - evil.cjs\nnpmMinimalAgeGate: 3d\n')
+    file(`${kind}/.yarnrc`, 'yarn-path "evil.cjs"\n')
+    const { stdout } = run([join(root, kind)], { env: { FAKE_YARN: version } })
+    assert.ok(stdout.includes(`/${kind} && ${command}\n`), stdout)
+    const log = JSON.parse(read(`${tool}.log`).trim().split('\n').at(-1)!)
+    assert.deepEqual(log.args, args)
+    assert.equal(log.files['package.json'], '{"dependencies":{"bad":"^1.0.0"}}')
+    assert.deepEqual(Object.keys(log.files).sort(), kind === 'modern' ? ['.yarnrc.yml', 'package.json', name] : [name, 'package.json'].sort())
+    if (kind === 'modern') assert.equal(log.files['.yarnrc.yml'], "'npmMinimalAgeGate': '3d'\n")
+  }
+  assert.ok(!existsSync(join(root, 'PWNED')))
+})
+
+test('a pinned development package in a classic Yarn workspace gets the command that moves it', (t) => {
+  const { root, file, run } = setup(t)
+  file('ws/package.json', '{"private":true,"workspaces":["packages/*"],"devDependencies":{"bad":"1.0.0"}}')
+  file('ws/packages/ui/package.json', '{"name":"ui"}')
+  file('ws/yarn.lock', LOCKS.classic[1].replace('^1.0.0', '1.0.0'))
+  const { stdout } = run([join(root, 'ws')], { env: { FAKE_YARN: '1.22.22', FAKE_STUCK: 'upgrade' } })
+  assert.match(stdout, /Fixes 1 vulnerability[^]*only in development dependencies[^]* && yarn upgrade && yarn add -W -D bad@1\.0\.1\n/)
+})
+
+test('a Yarn or Bun update that could not be tried says why, and only network trouble fails the scan', (t) => {
+  const { root, file, run } = setup(t)
+  for (const kind of ['modern', 'bun'] as const) {
+    file(`${kind}/package.json`, '{"dependencies":{"bad":"^1.0.0"}}')
+    file(`${kind}/${LOCKS[kind][0]}`, LOCKS[kind][1])
+  }
+  const check = (kind: string, env: Record<string, string>, why: RegExp, code: number) => {
+    const { stdout, status } = run([join(root, kind)], { env })
+    assert.match(stdout, why)
+    assert.match(stdout, /Couldn't test an update/)
+    assert.equal(status, code, stdout)
+  }
+  check('modern', { FAKE_YARN: '1.22.22' }, /it needs Yarn 2 or newer/, 0)
+  check('modern', { FAKE_FAIL: 'up ➤ YN0000: ┌ Resolution step\n➤ YN0082: │ bad@npm:^9: No candidates found' }, /tested: bad@npm:\^9: No candidates found\n/, 0)
+  check('modern', { FAKE_FAIL: 'up ➤ YN0001: │ RequestError: getaddrinfo ENOTFOUND registry.yarnpkg.com' }, /ENOTFOUND/, 1)
+  rmSync(join(root, 'bin/bun'))
+  check('bun', {}, /bun isn't set up on this Mac/, 0)
+})
+
+test('private names in Yarn and Bun projects are never sent', (t) => {
+  const { root, file, run, read } = setup(t)
+  const corp = 'https://npm.corp.example'
+  file('home/.yarnrc.yml', `npmScopes:\n  mine:\n    npmRegistryServer: "${corp}"\n`)
+  file('home/.bunfig.toml', `[install]\nregistry = "${corp}"\n`)
+  file('a/.yarnrc.yml', `npmRegistryServer: "${corp}"\n`)
+  for (const kind of ['modern', 'bun'] as const) {
+    file(`${kind}/package.json`, '{"dependencies":{"@mine/secret":"^1.0.0"}}')
+    file(`${kind}/${LOCKS[kind][0]}`, LOCKS[kind][1].replaceAll('bad@', '@mine/secret@').replaceAll('"bad"', '"@mine/secret"'))
+  }
+  file('a/b/package.json', '{"dependencies":{"bad":"^1.0.0"}}')
+  file('a/b/yarn.lock', LOCKS.modern[1])
+  assert.match(run([join(root, 'modern')]).stdout, /1 package in \S*modern was NOT checked/)
+  assert.match(run([join(root, 'bun')]).stdout, /bun was NOT checked: a private registry/)
+  assert.match(run([join(root, 'a/b')]).stdout, /b was NOT checked: a private registry/)
+  assert.doesNotMatch(read('web.log'), /secret|"bad"/)
+})
+
+test('the next scan says what changed, and an unfinished one is neither compared nor saved', (t) => {
+  const { root, file, project, run } = setup(t)
+  project('app')
+  const app = join(root, 'app')
+  const scan = (ids: string[], options = {}) => run([app], { osv: { 'bad@1.0.0': ids }, ...options }).stdout
+  assert.doesNotMatch(scan(['GHSA-1', 'GHSA-2']), /last scan/)
+  assert.match(scan(['GHSA-1', 'GHSA-2']), /Since your last scan \(less than a day ago\): nothing changed\./)
+  assert.doesNotMatch(scan([], { offline: true }), /gone/)
+  assert.match(scan(['GHSA-2', 'GHSA-3']), /last scan[^\n]*: 1 new: \S*app \(1\); 1 gone: \S*app \(1\)\./)
+  assert.match(run([]).stdout, /nothing changed/) // no folders this time, which doesn't make the project's problems gone
+  file('home/.config/fixfirst/last-scan.json', '{"Node.js":')
+  assert.doesNotMatch(scan(['GHSA-1']), /last scan/)
+})
+
+test('an ignored vulnerability is left out but counted, and a project cannot ignore its own', (t) => {
+  const { root, file, project, run } = setup(t)
+  project('app')
+  file('app/.config/fixfirst/ignore', 'GHSA-1\n')
+  assert.match(run([join(root, 'app')], { cwd: join(root, 'app') }).stdout, /1 vulnerability in 1 place[^]*Bad thing \(in bad 1\.0\.0\) \[GHSA-1\]/)
+  file('home/.config/fixfirst/ignore', `GHSA-1 in ${join(root, 'app')}\noops\n`)
+  const { stdout } = run([join(root, 'app')])
+  assert.match(stdout, /0 vulnerabilities in 0 places[^]*Ignored by you: \S*app \(1\)\n/)
+  assert.match(stdout, /Warning: Lines in ~\/\.config\/fixfirst\/ignore[^\n]*: oops/)
+})
+
+test('skills are a short count by default, and a full list with --all', (t) => {
+  const { file, run } = setup(t)
+  for (const name of ['one', 'two']) file(`home/.claude/skills/${name}/SKILL.md`, 'x')
+  const short = run([]).stdout
+  assert.match(short, /Skills and plugins: 2 found\. 2 from an unknown source \(--all lists them\)\n.*NOT checked for malicious instructions/)
+  assert.doesNotMatch(short, /one, two/)
+  assert.match(run(['--all']).stdout, /can't be checked \(fine if you wrote them\): one, two\n[^]*NOT checked for malicious instructions/)
 })
 
 test('an unreadable lockfile or missing advisory details make the run incomplete', (t) => {

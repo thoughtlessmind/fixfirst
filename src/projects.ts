@@ -1,16 +1,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, normalize, resolve } from 'node:path'
-import { isPackage, malwareIn, newIn, npmRegistries, pnpmRegistries, PRIVATE_DEFAULT, vulnsIn, type Dep } from './node.ts'
+import { checked, malwareIn, newIn, npmRegistries, pnpmRegistries, PRIVATE_DEFAULT, vulnsIn, type Dep } from './node.ts'
 import { isMajorJump, type Package } from './rank.ts'
-import { clean, isLookupFailure, isPublicRegistry, run, tilde, whyNot, type Warning } from './run.ts'
+import { clean, isLookupFailure, isPublicRegistry, run, tilde, whyNot, type Manager, type Warning } from './run.ts'
+import { isModernYarn, readBunLock, readYarnLock, workspacePatterns } from './yarn-bun.ts'
 import { parseYaml, toYaml, type Yaml } from './yaml.ts'
 
-type Manager = 'npm' | 'pnpm'
 type Project = { dir: string; label: string; manager: Manager; deps: Dep[]; members: string[]; skipped: string[]; ownRegistry: boolean; lock: string; /** other folders with the very same lockfile */ copies: string[] }
-type Manifest = Record<string, unknown> & { packageManager?: string; dependencies?: object; devDependencies?: object; optionalDependencies?: object }
+export type Manifest = Record<string, unknown> & { packageManager?: string; dependencies?: object; devDependencies?: object; optionalDependencies?: object }
 type NpmLock = { dependencies?: object; packages?: Record<string, { name?: string; version?: string; resolved?: string; link?: boolean; dev?: boolean }> }
-type Lock = {
+export type Lock = {
   deps: Dep[]
   /** "name@version" of what the project itself asks for, as opposed to what its packages bring in */
   direct: Set<string>
@@ -20,12 +20,8 @@ type Lock = {
   skipped: string[]
 }
 
-const LOCKS = { npm: 'package-lock.json', pnpm: 'pnpm-lock.yaml' } as const
-
-function checked(name: string, version: string, dev: boolean): Dep {
-  if (!isPackage(name, version)) throw new Error('its lockfile has a package name or version that npm would never write')
-  return { name, version, dev }
-}
+const LOCKS = { npm: 'package-lock.json', pnpm: 'pnpm-lock.yaml', yarn: 'yarn.lock', bun: 'bun.lock' } as const
+const MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'] as const
 
 /** Public packages in a package-lock.json, and the names of the ones from another registry, git or disk. */
 export function readNpmLock(text: string): Lock {
@@ -147,8 +143,39 @@ export function projectScopes(npmrc: string, workspace: string): string[] | null
   return isPrivate ? null : scopes
 }
 
-/** Settings also apply from folders above, such as a workspace's root. Your home folder's are npm's to report. */
-function scopesFor(dir: string): string[] | null {
+/** Private scopes in Yarn's settings files. Null when its default registry is private, or there's no telling. */
+export function yarnScopes(yarnrc: string, yarnrcYml: string): string[] | null {
+  const scopes: string[] = []
+  let isPrivate = false
+  const add = (scope: string, url: unknown) => {
+    if (url === undefined || isPublicRegistry(url)) return
+    if (scope) scopes.push(`@${scope.replace(/^@/, '')}/`)
+    else isPrivate = true
+  }
+  // Classic Yarn: registry "https://...", or "@scope:registry" "https://..."
+  for (const [, scope, url] of yarnrc.matchAll(/^[^\S\r\n]*["']?(?:(@[^:\s"']+):)?registry["']?[^\S\r\n]+["']?([^\s"']*)/gm)) add(scope ?? '', url)
+  try {
+    const { npmRegistryServer, npmScopes } = Object(parseYaml(yarnrcYml, '.yarnrc.yml')) as { npmRegistryServer?: string; npmScopes?: Record<string, { npmRegistryServer?: string } | null> }
+    add('', npmRegistryServer)
+    for (const [scope, settings] of Object.entries(npmScopes ?? {})) add(scope, settings?.npmRegistryServer)
+  } catch {
+    if (/registr|scopes|\\/i.test(yarnrcYml)) return null
+  }
+  return isPrivate ? null : scopes
+}
+
+/** We don't read TOML, so any registry in Bun's settings that isn't plainly npm's own counts as private. */
+export function isBunPrivate(bunfig: string): boolean {
+  if (!/registry|scopes|\\/i.test(bunfig.replace(/^\s*#.*$/gm, ''))) return false
+  const urls = bunfig.match(/https?:[^"'\s]+/g) ?? []
+  return /[$\\]/.test(bunfig) || /scopes/i.test(bunfig) || urls.length === 0 || !urls.every(isPublicRegistry)
+}
+
+/** Settings also apply from folders above, such as a workspace's root. Your home folder's are npm's to report, but Yarn's and Bun's are not. */
+function scopesFor(dir: string, managers: Manager[]): string[] | null {
+  const [usesYarn, usesBun] = [managers.includes('yarn'), managers.includes('bun')]
+  const isSet = (pattern: RegExp) => Object.entries(process.env).some(([key, url]) => pattern.test(key) && url && !isPublicRegistry(url))
+  if ((usesYarn && isSet(/^yarn_(npm_)?registry(_server)?$/i)) || (usesBun && isSet(/^bun_config_registry$/i))) return null
   // Follows links: a linked .npmrc still counts.
   const read = (path: string) => {
     const stats = statSync(path, { throwIfNoEntry: false })
@@ -159,14 +186,29 @@ function scopesFor(dir: string): string[] | null {
   const all: string[] = []
   // npm and pnpm go by the real folder, not the link you came through.
   const [start, home] = [realpathSync(dir), realpathSync(homedir())]
+  const addOwn = (at: string): boolean => {
+    const scopes = usesYarn ? yarnScopes(read(join(at, '.yarnrc')), read(join(at, '.yarnrc.yml'))) : []
+    if (!scopes || (usesBun && isBunPrivate(read(join(at, 'bunfig.toml')) + read(join(at, '.bunfig.toml'))))) return false
+    all.push(...scopes)
+    return true
+  }
+  if (!addOwn(home) || (process.env.XDG_CONFIG_HOME && !addOwn(process.env.XDG_CONFIG_HOME))) return null
   for (let at = start; ; at = dirname(at)) {
     if (at === home && at !== start) return all
     const scopes = projectScopes(read(join(at, '.npmrc')), read(join(at, 'pnpm-workspace.yaml')))
-    if (!scopes) return null
+    if (!scopes || !addOwn(at)) return null
     all.push(...scopes)
     if (at === dirname(at)) return all
   }
 }
+
+function manifestIn(dir: string, folder: string): Manifest | null {
+  const path = join(dir, folder, 'package.json')
+  return !isOutside(folder) && existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Manifest) : null
+}
+
+const readLock = (manager: Manager, text: string, dir: string): Lock =>
+  ({ npm: readNpmLock, pnpm: readPnpmLock, bun: readBunLock, yarn: (t: string) => readYarnLock(t, dir, (folder) => manifestIn(dir, folder)) })[manager](text)
 
 export function findProjects(root: string): { projects: Project[]; warnings: Warning[]; failed: boolean } {
   const projects: Project[] = []
@@ -178,8 +220,9 @@ export function findProjects(root: string): { projects: Project[]; warnings: War
     const entries = readdirSync(dir, { withFileTypes: true })
     const has = (name: string) => entries.some((e) => e.name === name && e.isFile())
     const label = tilde(dir)
-    const others = ['yarn.lock', 'bun.lock', 'bun.lockb', 'npm-shrinkwrap.json'].filter(has)
-    const isLocked = isCovered || covered.has(dir) || others.length > 0 || has(LOCKS.npm) || has(LOCKS.pnpm)
+    const found = MANAGERS.filter((m) => has(LOCKS[m]))
+    const others = found.length ? [] : ['bun.lockb', 'npm-shrinkwrap.json'].filter(has)
+    const isLocked = isCovered || covered.has(dir) || others.length > 0 || found.length > 0
     // Until a lockfile is read, there's no telling which folders below it covers.
     let coversAll = isCovered || others.length > 0
     if (has('package.json')) {
@@ -187,21 +230,20 @@ export function findProjects(root: string): { projects: Project[]; warnings: War
         const { packageManager, dependencies, devDependencies, optionalDependencies } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Manifest
         const wanted = strings([dependencies, devDependencies, optionalDependencies]).filter((spec) => !/^(workspace|file|link):/.test(spec))
         if (!isLocked && wanted.length > 0) warnings.push({ name: label, text: " was NOT checked: there's no lockfile" })
-        const found = (['npm', 'pnpm'] as const).filter((m) => has(LOCKS[m]))
         const declared = found.filter((m) => packageManager?.startsWith(`${m}@`))
         const used = declared.length ? declared : found
         for (const m of found.filter((m) => !used.includes(m))) {
           warnings.push(`${label} has a leftover ${LOCKS[m]}: its package.json says it uses ${used[0]}. Ignored it.`)
         }
-        if (found.length === 0 && others.length > 0) warnings.push({ name: label, text: ` was NOT checked: fixfirst can't read ${others[0]} yet` })
-        const scopes = found.length ? scopesFor(dir) : []
+        if (found.length === 0 && others.length > 0) warnings.push({ name: label, text: ` was NOT checked: fixfirst can't read ${others[0]}${others[0] === 'bun.lockb' ? '. "bun install --save-text-lockfile" makes one it can' : ' yet'}` })
+        const scopes = found.length ? scopesFor(dir, used) : []
         if (found.length && scopes === null) {
           coversAll = true
           warnings.push({ name: label, text: " was NOT checked: a private registry, or settings fixfirst can't read, mean its package names shouldn't be sent out" })
         } else if (scopes) {
           for (const manager of used) {
             const lock = readFileSync(join(dir, LOCKS[manager]), 'utf8')
-            const { deps, members, skipped } = { npm: readNpmLock, pnpm: readPnpmLock }[manager](lock)
+            const { deps, members, skipped } = readLock(manager, lock, dir)
             if (wanted.length > 0 && deps.length + skipped.length === 0) throw new Error(`its ${LOCKS[manager]} lists no packages, though its package.json asks for some`)
             for (const member of members) covered.add(join(dir, member))
             projects.push({
@@ -265,9 +307,10 @@ const PNPM_SETTINGS = [
   'minimumReleaseAge', 'minimumReleaseAgeExclude', 'minimumReleaseAgeStrict', 'autoInstallPeers', 'resolutionMode', 'savePrefix', 'saveExact',
   'linkWorkspacePackages', 'injectWorkspacePackages', 'supportedArchitectures',
 ]
+const YARN_SETTINGS = ['catalog', 'catalogs', 'packageExtensions', 'defaultSemverRangePrefix', 'npmMinimalAgeGate', 'npmPreapprovedPackages', 'supportedArchitectures']
 const MANIFEST_FIELDS = [
   'name', 'version', 'private', 'workspaces', 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta',
-  'bundleDependencies', 'bundledDependencies', 'overrides', 'resolutions', 'engines', 'os', 'cpu',
+  'bundleDependencies', 'bundledDependencies', 'catalog', 'catalogs', 'overrides', 'resolutions', 'engines', 'os', 'cpu',
 ]
 const pick = (from: object, keys: string[]) => Object.fromEntries(Object.entries(from).filter(([key]) => keys.includes(key)))
 const strings = (value: unknown): string[] => (typeof value === 'string' ? [value] : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [])
@@ -292,48 +335,80 @@ function isUnsafePattern(pattern: string): boolean {
   return /[{([,|][/~,|})\]]/.test(pattern) || pattern.split('/').some((part) => part.includes('.') && /[{}()[\],|]/.test(part))
 }
 
-/** A pnpm-workspace.yaml with only the settings that pick versions, written out again from what we read. */
-export function safeWorkspace(text: string): string {
-  const settings = pick(Object(parseYaml(text)), PNPM_SETTINGS) as Record<string, Yaml>
+/** A pnpm-workspace.yaml or .yarnrc.yml with only the settings that pick versions, written out again from what we read. */
+export function safeWorkspace(text: string, file?: string): string {
+  const settings = pick(Object(parseYaml(text, file)), file ? YARN_SETTINGS : PNPM_SETTINGS) as Record<string, Yaml>
   refuseOutside(strings([settings.catalog, settings.catalogs, settings.overrides, settings.packageExtensions]))
   if (strings(settings.packages).some(isUnsafePattern)) throw new Error('a workspace folder may be outside the project')
   return toYaml(settings).trimStart()
+}
+
+/** The commands each package manager needs, and the flags that keep a trial to the lockfile, with scripts off. */
+function commandsFor(manager: Manager, isWorkspace: boolean, isModern: boolean): { update: string[]; bump: string[]; /** for development packages, where they need another command */ devBump?: string[]; flags: string[] } {
+  if (manager === 'npm') return { update: ['update'], bump: ['install'], flags: ['--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'] }
+  if (manager === 'pnpm') {
+    const update = isWorkspace ? ['-r', 'update'] : ['update']
+    return { update, bump: update, flags: ['--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile'] }
+  }
+  if (manager === 'bun') {
+    const update = isWorkspace ? ['update', '-r'] : ['update']
+    return { update, bump: update, flags: ['--lockfile-only', '--ignore-scripts'] }
+  }
+  if (isModern) return { update: ['up', '-R', '**'], bump: ['up'], flags: ['--mode=update-lockfile'] }
+  // Classic Yarn can't update just the lockfile, so this one downloads the packages too.
+  const flags = ['--ignore-scripts', '--non-interactive']
+  // In a workspace, "upgrade" silently leaves development packages as they were.
+  return isWorkspace ? { update: ['upgrade'], bump: ['upgrade', '-W'], devBump: ['add', '-W', '-D'], flags } : { update: ['upgrade'], bump: ['upgrade'], flags }
 }
 
 /** Runs the suggested commands on a temporary copy, so what we claim they fix is what they fix. */
 async function tryUpdate(project: Project, isPublic: (name: string) => boolean): Promise<{ lock: Lock; commands: string[]; bumpError?: Error }> {
   const { dir, manager, members } = project
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'fixfirst-')))
+  const isModern = manager === 'yarn' && isModernYarn(project.lock)
+  // npm and classic Yarn can only move the root's own packages by name.
+  const movesMembers = manager === 'pnpm' || manager === 'bun' || isModern
   try {
     const direct = new Set<string>()
+    const rootDev = new Set<string>()
     for (const member of ['.', ...members]) {
       // The lockfile may come from a stranger: don't let it point outside the copy.
       if (isOutside(member) || !`${realpathSync(join(dir, member))}/`.startsWith(`${realpathSync(dir)}/`)) throw new Error(`workspace folder ${member} is outside the project`)
       const original = JSON.parse(readFileSync(join(dir, member, 'package.json'), 'utf8')) as Manifest & { pnpm?: object }
       // Leaves out packageManager, which could make us download and run the project's own choice of one.
       const manifest: Manifest = { ...pick(original, MANIFEST_FIELDS), ...(original.pnpm && { pnpm: pick(original.pnpm, PNPM_SETTINGS) }) }
-      const { dependencies, devDependencies, optionalDependencies, peerDependencies, overrides, resolutions, workspaces } = manifest
+      const { dependencies, devDependencies, optionalDependencies, peerDependencies, overrides, resolutions, catalog, catalogs } = manifest
+      const { catalog: bunCatalog, catalogs: bunCatalogs } = Object(manifest.workspaces) as Manifest
       const { overrides: pnpmOverrides, packageExtensions } = (manifest.pnpm ?? {}) as Manifest
-      refuseOutside(strings([dependencies, devDependencies, optionalDependencies, peerDependencies, overrides, resolutions, pnpmOverrides, packageExtensions]), member)
-      if (strings(workspaces).some(isUnsafePattern)) throw new Error('a workspace folder may be outside the project')
+      refuseOutside(strings([dependencies, devDependencies, optionalDependencies, peerDependencies, overrides, resolutions, pnpmOverrides, packageExtensions, catalog, catalogs, bunCatalog, bunCatalogs]), member)
+      if (workspacePatterns(manifest).some(isUnsafePattern)) throw new Error('a workspace folder may be outside the project')
+      if (member === '.') for (const name of Object.keys(devDependencies ?? {})) rootDev.add(name)
       for (const group of [manifest.dependencies, manifest.devDependencies, manifest.optionalDependencies]) {
-        for (const name of Object.keys(group ?? {})) if (manager === 'pnpm' || member === '.') direct.add(name)
+        for (const name of Object.keys(group ?? {})) if (movesMembers || member === '.') direct.add(name)
       }
+      // The Yarn that made the lockfile, if it's an official one already on this Mac. Ours may be too old to read it.
+      if (isModern && member === '.' && /^yarn@\d+\.\d+\.\d+(\+[\w.]+)?$/.test(original.packageManager ?? '')) manifest.packageManager = original.packageManager
       mkdirSync(join(temp, member), { recursive: true })
       writeFileSync(join(temp, member, 'package.json'), JSON.stringify(manifest))
     }
-    // .npmrc and .pnpmfile.cjs stay behind on purpose: both can make the package manager run code.
+    // .npmrc, .pnpmfile.cjs and Yarn's own copy and plugins stay behind on purpose: all can make the package manager run code.
     writeFileSync(join(temp, LOCKS[manager]), manager === 'pnpm' ? projectPart(project.lock) : project.lock)
-    const isWorkspace = manager === 'pnpm' && existsSync(join(dir, 'pnpm-workspace.yaml'))
-    if (isWorkspace) writeFileSync(join(temp, 'pnpm-workspace.yaml'), safeWorkspace(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')))
+    const isPnpmWorkspace = manager === 'pnpm' && existsSync(join(dir, 'pnpm-workspace.yaml'))
+    if (isPnpmWorkspace) writeFileSync(join(temp, 'pnpm-workspace.yaml'), safeWorkspace(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')))
 
-    const flags = manager === 'npm' ? ['--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'] : ['--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile']
-    const read = () => ({ npm: readNpmLock, pnpm: readPnpmLock })[manager](readFileSync(join(temp, LOCKS[manager]), 'utf8'))
+    if (isModern && existsSync(join(dir, '.yarnrc.yml'))) writeFileSync(join(temp, '.yarnrc.yml'), safeWorkspace(readFileSync(join(dir, '.yarnrc.yml'), 'utf8'), '.yarnrc.yml'))
+    if (manager === 'bun' && existsSync(join(dir, 'bunfig.toml')) && /minimumReleaseAge/.test(readFileSync(join(dir, 'bunfig.toml'), 'utf8'))) throw new Error('its bunfig.toml limits how new a version may be')
+    if (manager === 'yarn') {
+      const version = await run('yarn', ['--version'], { cwd: temp }).catch(() => '')
+      if (!/^\d/.test(version) || version.startsWith('1.') === isModern) throw new Error(`it needs ${isModern ? 'Yarn 2 or newer' : 'Yarn 1'}, which isn't set up on this Mac`)
+    }
+
+    const { update, bump, devBump, flags } = commandsFor(manager, manager === 'pnpm' ? isPnpmWorkspace : members.length > 0, isModern)
+    const read = () => readLock(manager, readFileSync(join(temp, LOCKS[manager]), 'utf8'), temp)
     const attempt = async (args: string[]) => {
       await run(manager, [...args, ...flags], { cwd: temp, timeout: 180_000 })
-      return `${manager} ${args.join(' ')}`
+      return `${manager} ${args.map(shellQuote).join(' ')}`
     }
-    const update = isWorkspace ? ['-r', 'update'] : ['update']
     const commands = [await attempt(update)]
     let lock = read()
 
@@ -345,15 +420,17 @@ async function tryUpdate(project: Project, isPublic: (name: string) => boolean):
     const left = await vulnsIn(candidates.map((d) => [d]))
     const stuck = candidates.filter((_, i) => left[i].size > 0)
     const bumps: string[] = []
+    const devBumps: string[] = []
     let bumpError: Error | undefined
     for (const { name, version } of stuck) {
       const stdout = await run('npm', ['view', name, 'versions', '--json'], { cwd: temp })
       const to = safeBump(version, [JSON.parse(stdout) as string | string[]].flat())
-      if (to) bumps.push(`${name}@${to}`)
+      if (to) (devBump && rootDev.has(name) ? devBumps : bumps).push(`${name}@${to}`)
     }
-    if (bumps.length > 0) {
+    for (const [command, names] of [[bump, bumps], [devBump ?? bump, devBumps]]) {
+      if (names.length === 0) continue
       try {
-        commands.push(await attempt([...(manager === 'npm' ? ['install'] : update), ...bumps]))
+        commands.push(await attempt([...command, ...names]))
         lock = read()
       } catch (error) {
         // Usually a conflict with something else. What "update" alone fixes still stands.
@@ -388,7 +465,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
   if (!npm.isDefaultPublic) throw new Error(PRIVATE_DEFAULT)
   const usesPnpm = [...all.values()].some((p) => p.manager === 'pnpm')
   const pnpm = usesPnpm ? await pnpmRegistries().catch(() => null) : npm
-  const usable = [...all.values()].filter((p) => p.manager === 'npm' || pnpm?.isDefaultPublic)
+  const usable = [...all.values()].filter((p) => p.manager !== 'pnpm' || pnpm?.isDefaultPublic)
   if (usable.length < all.size) {
     failed = true
     warnings.push(`pnpm projects were NOT checked: ${pnpm ? "your pnpm settings use a private registry, so package names shouldn't be sent out" : "couldn't read your pnpm settings"}`)
@@ -456,7 +533,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
         copies: project.copies,
         upgrade: after && !hasHiddenCharacters ? [`cd ${cdTarget(project.dir)}`, ...commands].join(' && ') : '',
         notes: [
-          'commit first, because this updates every dependency within your version ranges',
+          `commit first, because this updates every dependency within your version ranges${project.manager === 'bun' ? ', and raises the ranges in package.json to match' : ''}`,
           ...(hasHiddenCharacters ? [`its folder name has hidden characters, so check it before you run: ${commands.join(' && ')}`] : []),
         ],
         after: ['run your tests', ...(project.copies.length ? [`repeat it in ${project.copies.join(', ')}, which has the same lockfile`] : [])],
