@@ -29,6 +29,10 @@ export const clean = (s: string) => stripVTControlCharacters(s).replace(/[\x00-\
 export const isPnpmMissing = (error: Error & { code?: string; stderr?: string }) =>
   error.code === 'ENOENT' || /corepack|Network access disabled by the environment/i.test(`${error.stderr}${error.message}`)
 
+/** A command or online service failed us, unlike a conflict or a package that isn't there, which trying again won't change. */
+export const isLookupFailure = (error: Error & { stderr?: string }) =>
+  ('cmd' in error || 'url' in error) && !isPnpmMissing(error) && !/ERESOLVE|ETARGET|E404|NO_MATCHING_VERSION|FETCH_404/.test(`${error.stderr}${error.message}`)
+
 export const tilde = (path: string) => (path === homedir() || path.startsWith(`${homedir()}/`) ? `~${path.slice(homedir().length)}` : path)
 
 export const isPublicRegistry = (url: unknown) => /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)(\/|$)/.test(String(url))

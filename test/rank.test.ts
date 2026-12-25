@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
-import { nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
+import { isInstalled, nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
 import { cdTarget, findProjects, isFromRegistry, mergeCopies, projectScopes, readNpmLock, readPnpmLock, safeBump, safeWorkspace } from '../src/projects.ts'
 import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
 import { safeEnv } from '../src/run.ts'
@@ -114,9 +114,19 @@ test('Node stays on its major until that major is out of support', () => {
 })
 
 test('the Node upgrade command matches how it was installed', () => {
-  assert.equal(nodeUpgrade('/u/.local/share/mise/installs/node/24.1.0/bin/node', '24.1.0', '24.2.0'), 'mise install node@24.2.0')
+  assert.equal(nodeUpgrade('/u/.local/share/mise/installs/node/24.1.0/bin/node', '24.1.0', '24.2.0'), 'mise use -g node@24.2.0')
   assert.equal(nodeUpgrade('/u/.nvm/versions/node/v24.1.0/bin/node', '24.1.0', '24.2.0'), 'nvm install 24.2.0 --reinstall-packages-from=24.1.0')
   assert.equal(nodeUpgrade('/u/.hermes/node/bin/node', '24.1.0', '24.2.0'), '')
+})
+
+test('a Node version that is already installed is switched to, not installed again', (t) => {
+  const root = tempDir(t)
+  const nvm = (v: string) => join(root, '.nvm/versions/node', `v${v}`, 'bin/node')
+  mkdirSync(nvm('24.2.0'), { recursive: true })
+  assert.equal(isInstalled(nvm('24.1.0'), '24.1.0', '24.2.0'), true)
+  assert.equal(nodeUpgrade(nvm('24.1.0'), '24.1.0', '24.2.0'), 'nvm alias default 24.2.0')
+  assert.equal(isInstalled(nvm('24.1.0'), '24.1.0', '24.3.0'), false)
+  assert.equal(isInstalled('/bin/sh', '24.1.0', '24.2.0'), false) // no version in the path, so no telling
 })
 
 test('readTools finds nested and scoped dependencies but skips linked projects', (t) => {

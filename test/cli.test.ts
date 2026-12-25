@@ -26,6 +26,7 @@ const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(join(root, 'npm.log'))}, JSON.stringify({ args, git: process.env.npm_config_git, GIT_DIR: process.env.GIT_DIR }) + '\\n')
 if (args[0] === 'config') console.log(JSON.stringify({ registry: process.env.FAKE_REGISTRY || 'https://registry.npmjs.org/', '@corp:registry': 'https://npm.corp.example/' }))
 if (args[0] === 'root') console.log(${JSON.stringify(join(root, 'global'))})
+if (process.env.FAKE_FAIL?.startsWith(args[0] + ' ')) { console.error(process.env.FAKE_FAIL); process.exit(1) }
 if (args[0] === 'view') console.log('["1.0.0","1.0.1"]')
 if (args[0] === 'update') fs.writeFileSync('package-lock.json', process.env.FAKE_UPDATED)
 if (args[0] === 'install') fs.writeFileSync('package-lock.json', JSON.stringify({ packages: { 'node_modules/tool': { version: '1.0.1' } } }))
@@ -285,6 +286,51 @@ test('an update that keeps malware is refused too', (t) => {
   const { stdout } = run([join(root, 'app')], { osv: { 'bad@1.0.0': ['GHSA-1', 'MAL-1'], 'bad@1.0.1': ['MAL-1'], 'tool@1.0.0': ['GHSA-2', 'MAL-2'], 'tool@1.0.1': ['MAL-2'] } })
   assert.match(stdout, /Don't update [^]*Don't upgrade tool|Don't upgrade tool[^]*Don't update /)
   assert.match(stdout, /0 upgrades would help/)
+})
+
+test('an old Node is told to upgrade before anything runs', (t) => {
+  const { root, file, run, read } = setup(t)
+  file('old.mjs', "Object.defineProperty(process, 'versions', { value: { ...process.versions, node: '20.19.0' } })")
+  const old = { env: { NODE_OPTIONS: `--import=${join(root, 'old.mjs')}` } }
+  const { stdout, stderr, status } = run([], old)
+  assert.match(stderr, /needs Node 22 or newer, and this is Node 20\.19\.0/)
+  assert.deepEqual([stdout, status, read('web.log')], ['', 1, ''])
+  assert.equal(run(['--help'], old).status, 0)
+})
+
+test('an update that could not be tested is never called "no fix found"', (t) => {
+  const { root, file, project, run } = setup(t)
+  file('global/tool/package.json', '{"name":"tool","version":"1.0.0"}')
+  const osv = { 'tool@1.0.0': ['GHSA-1'] }
+  const down = run([], { osv, env: { FAKE_FAIL: 'view npm error network ENOTFOUND' } })
+  assert.match(down.stdout, /Couldn't test an update, so there may be a fix[^\n]*tool \(high\)/)
+  assert.doesNotMatch(down.stdout, /No fix found/)
+  assert.equal(down.status, 1)
+  // A conflict isn't a failed scan, whether it hits the update or the bump of a pinned package.
+  project('app')
+  for (const command of ['update', 'install']) {
+    const { stdout, status } = run([join(root, 'app')], { updated: lock('1.0.0'), env: { FAKE_FAIL: `${command} npm error code ERESOLVE` } })
+    assert.match(stdout, /conflict with each other[^]*Couldn't test an update[^\n]*app \(high/, command)
+    assert.doesNotMatch(stdout, /No fix found/, command)
+    assert.equal(status, 0, command)
+  }
+  // When the update was tested and there's nothing newer, it still says so.
+  assert.match(run([], { osv: { ...osv, 'tool@1.0.1': ['GHSA-1'] } }).stdout, /no confirmed security fix in it: tool/)
+})
+
+test('malware you already have comes first, with how to remove it', (t) => {
+  const { root, file, project, run } = setup(t)
+  file('global/tool/package.json', '{"name":"tool","version":"1.0.0"}')
+  const stuck = run([], { osv: { 'tool@1.0.0': ['MAL-1'], 'tool@1.0.1': ['MAL-1'] } }).stdout
+  assert.match(stuck, /^REMOVE THIS: tool 1\.0\.0 is listed as malicious \(MAL-1\)\n.*passwords[^]*\$ npm uninstall -g tool\n/)
+  assert.doesNotMatch(stuck, /No fix found/)
+  assert.match(run([], { osv: { 'tool@1.0.0': ['MAL-1'] } }).stdout, /^REMOVE THIS: tool 1\.0\.0 [^]*An upgrade clears it\n   \$ npm install -g tool@latest\n/)
+  // Clones share a lockfile, so all of them have it.
+  project('all/app')
+  project('all/clone')
+  const inProject = run([join(root, 'all')], { osv: { 'bad@1.0.0': ['MAL-1'] } }).stdout
+  assert.match(inProject, /^REMOVE THIS: bad 1\.0\.0 in \S*all\/app, \S*all\/clone is listed as malicious/)
+  assert.doesNotMatch(run([], { osv: { 'tool@1.0.0': ['GHSA-1'] } }).stdout, /REMOVE THIS/)
 })
 
 test('an unreadable lockfile or missing advisory details make the run incomplete', (t) => {

@@ -10,7 +10,7 @@ export async function getJson<T>(url: string, body?: unknown): Promise<T> {
       if (!res.ok) throw new Error(`${url} returned ${res.status}`)
       return (await res.json()) as T
     } catch (error) {
-      if (attempt === 2) throw error
+      if (attempt === 2) throw Object.assign(error as Error, { url })
     }
   }
 }

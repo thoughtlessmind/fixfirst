@@ -38,6 +38,12 @@ export type Package = {
   /** Vulnerabilities the upgrade would bring in. */
   adds?: { id: string; severity?: string; inside?: string }[]
   upgrade: string
+  /** The command that uninstalls it, when there is one. */
+  remove?: string
+  /** The newer version couldn't be tried, so there may be a fix we don't know of. */
+  untested?: boolean
+  /** Other projects with the very same lockfile. */
+  copies?: string[]
   notes: string[]
 }
 export type Known = {
@@ -46,7 +52,7 @@ export type Known = {
   exploited: Map<string, string>
   now: Date
 }
-export type Fix = Omit<Package, 'vulns' | 'to' | 'adds'> & {
+export type Fix = Omit<Package, 'vulns' | 'to' | 'adds' | 'remove' | 'untested' | 'copies'> & {
   to: string
   adds: { id: string; severity: Severity }[]
   severity: Severity
@@ -62,12 +68,17 @@ export type Fix = Omit<Package, 'vulns' | 'to' | 'adds'> & {
   devOnly: boolean
   daysKnown: number | null
 }
-export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; /** the dependencies they are in */ in: string[]; upgradeWontHelp: boolean }
+export type Unfixed = { name: string; version: string; severity: Severity; exploitedIn: string | null; ids: string[]; /** the dependencies they are in */ in: string[]; upgradeWontHelp: boolean; untested: boolean }
+/** Something already installed, or in a project's lockfile, that is listed as malicious. */
+export type Malware = { name: string; /** the malicious packages */ packages: string[]; ids: string[]; copies: string[]; /** does the upgrade clear it? */ cleared: boolean; command: string }
+
+/** OSV's MAL- ids mark packages that are malicious, not just vulnerable. */
+export const isMalware = (id: string) => id.startsWith('MAL-')
 
 const level = (s: Severity) => SEVERITIES.indexOf(s)
 
 function severityOf(v: Vuln, record?: OsvRecord): Severity {
-  if (v.id.startsWith('MAL-')) return 'CRITICAL' // OSV's ids for malicious packages, which carry no rating
+  if (isMalware(v.id)) return 'CRITICAL' // these carry no rating
   for (const text of [v.severity, record?.database_specific?.severity]) {
     const name = text?.toUpperCase().replace('MODERATE', 'MEDIUM')
     const known = SEVERITIES.find((s) => s === name)
@@ -98,12 +109,13 @@ function exposure(f: Fix): number {
   return f.requested || f.usedBy.length > 0 ? 1 : 0
 }
 
-export function rank(packages: Package[], { records, exploited, now }: Known): { fixes: Fix[]; unfixed: Unfixed[]; windowsOnly: string[] } {
+export function rank(packages: Package[], { records, exploited, now }: Known): { fixes: Fix[]; unfixed: Unfixed[]; windowsOnly: string[]; malware: Malware[] } {
   const fixes: Fix[] = []
   const unfixed: Unfixed[] = []
   const windowsOnly: string[] = []
+  const malware: Malware[] = []
 
-  for (const { vulns: raw, adds = [], to, ...pkg } of packages) {
+  for (const { vulns: raw, adds = [], to, remove = '', untested = false, copies = [], ...pkg } of packages) {
     const all = raw.map((v) => {
       const record = records.get(v.id)
       const ids = [v.id, ...(v.aliases ?? []), ...(record?.aliases ?? [])]
@@ -118,9 +130,22 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         published: record?.published,
       }
     })
-    windowsOnly.push(...all.filter((v) => isWindowsOnly(v.title)).map((v) => v.id))
+    const malicious = all.filter((v) => isMalware(v.id))
+    if (malicious.length > 0) {
+      const cleared = to !== null && malicious.every((v) => v.fixed)
+      malware.push({
+        name: pkg.name,
+        packages: [...new Set(malicious.map((v) => v.inside ?? `${pkg.name} ${pkg.from}`))],
+        ids: malicious.map((v) => v.id),
+        copies,
+        cleared,
+        command: cleared ? pkg.upgrade : remove,
+      })
+    }
+    const isIgnored = (v: (typeof all)[number]) => !isMalware(v.id) && isWindowsOnly(v.title)
+    windowsOnly.push(...all.filter(isIgnored).map((v) => v.id))
     const vulns = all
-      .filter((v) => !isWindowsOnly(v.title))
+      .filter((v) => !isIgnored(v))
       .sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity) || Number(a.dev) - Number(b.dev))
     const maxSeverity = (vs: typeof vulns) => vs.reduce<Severity>((max, v) => (level(v.severity) > level(max) ? v.severity : max), 'UNKNOWN')
     const inside = (vs: typeof vulns) => [...new Set(vs.flatMap((v) => v.inside ?? []))]
@@ -158,6 +183,7 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
         ids: left.map((v) => v.id),
         in: inside(left),
         upgradeWontHelp: to !== null && cleared.length === 0,
+        untested,
       })
     }
   }
@@ -170,5 +196,5 @@ export function rank(packages: Package[], { records, exploited, now }: Known): {
       (b.daysKnown ?? 0) - (a.daysKnown ?? 0),
   )
   unfixed.sort((a, b) => Number(!!b.exploitedIn) - Number(!!a.exploitedIn) || level(b.severity) - level(a.severity))
-  return { fixes, unfixed, windowsOnly }
+  return { fixes, unfixed, windowsOnly, malware }
 }

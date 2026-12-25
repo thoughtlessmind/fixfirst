@@ -2,8 +2,8 @@ import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { getJson, vulnIds, type Query } from './osv.ts'
-import type { Package, Vuln } from './rank.ts'
-import { isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
+import { isMalware, type Package, type Vuln } from './rank.ts'
+import { isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
 
 type Release = { version: string; lts: string | false }
 type Schedule = Record<string, { end: string }>
@@ -19,10 +19,17 @@ export function nodeTarget(version: string, releases: Release[], schedule: Sched
   return target && target !== version ? target : null
 }
 
+/** Version managers keep each version in a folder of its own, so the new one may be there already. */
+export function isInstalled(execPath: string, from: string, to: string): boolean {
+  const path = execPath.replaceAll(from, to)
+  return path !== execPath && existsSync(path)
+}
+
 export function nodeUpgrade(execPath: string, from: string, to: string): string {
-  if (execPath.includes('/mise/installs/')) return `mise install node@${to}`
-  if (execPath.includes('/.nvm/')) return `nvm install ${to} --reinstall-packages-from=${from}`
-  if (execPath.includes('/fnm')) return `fnm install ${to}`
+  const installed = isInstalled(execPath, from, to)
+  if (execPath.includes('/mise/installs/')) return `mise use -g node@${to}`
+  if (execPath.includes('/.nvm/')) return installed ? `nvm alias default ${to}` : `nvm install ${to} --reinstall-packages-from=${from}`
+  if (execPath.includes('/fnm')) return installed ? `fnm default ${to}` : `fnm install ${to}`
   if (execPath.includes('/.volta/')) return `volta install node@${to}`
   return ''
 }
@@ -66,6 +73,10 @@ export async function scanNode(now: Date): Promise<{ packages: Package[]; warnin
   const packages = copies.map((c, i): Package => {
     const home = tilde(dirname(dirname(c.execPath)))
     const upgrade = c.to ? nodeUpgrade(c.execPath, c.version, c.to) : ''
+    const stays = `${c.version} stays installed until you remove it`
+    const next = c.to && isInstalled(c.execPath, c.version, c.to)
+      ? `${c.to} is already installed, so open a new terminal and run "node -v" first; you only need this if it isn't ${c.to}`
+      : /^(mise|volta) /.test(upgrade) ? stays : `afterwards, switch to ${c.to}; ${stays}`
     return {
       name: c.command === 'active' ? 'Node.js' : `Node.js in ${home}`,
       from: c.version,
@@ -77,8 +88,8 @@ export async function scanNode(now: Date): Promise<{ packages: Package[]; warnin
       usedBy: [],
       upgrade,
       notes: [
-        ...(upgrade ? [`afterwards, switch to ${c.to}; ${c.version} stays installed until you remove it`] : [`update it with whatever installed it in ${home}`]),
-        ...(c.command === 'active' && !upgrade.startsWith('nvm') ? ['your global npm packages stay with the old Node, so reinstall them on the new one'] : []),
+        ...(upgrade ? [next] : [`update it with whatever installed it in ${home}`]),
+        ...(c.command === 'active' && !upgrade.includes('--reinstall-packages-from') ? ['your global npm packages stay with the old Node, so reinstall them on the new one'] : []),
       ],
     }
   })
@@ -149,9 +160,8 @@ export async function vulnsIn(lists: Dep[][]): Promise<Map<string, Dep>[]> {
 export const newIn = (after: Map<string, Dep>, before: Map<string, Dep>) =>
   [...after].filter(([id]) => !before.has(id)).map(([id, d]) => ({ id, inside: `${d.name} ${d.version}` }))
 
-/** OSV's MAL- ids mark packages that are malicious, not just vulnerable. */
 export function malwareIn(after: Map<string, Dep>): { id: string; inside: string } | undefined {
-  return newIn(after, new Map()).find((v) => v.id.startsWith('MAL-'))
+  return newIn(after, new Map()).find((v) => isMalware(v.id))
 }
 
 export const PRIVATE_DEFAULT = "your npm settings use a private registry, so package names shouldn't be sent out"
@@ -180,7 +190,7 @@ export async function pnpmRegistries(): Promise<{ isDefaultPublic: boolean; scop
   return { isDefaultPublic: (!registry || isPublicRegistry(registry)) && !hidden.some(isDefault), scopes: hidden.map((scope) => `${scope}/`) }
 }
 
-export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: string[] }> {
+export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: string[]; failed: boolean }> {
   const [root, { isDefaultPublic, scopes }] = await Promise.all([run('npm', ['root', '-g']), npmRegistries()])
   if (!isDefaultPublic) throw new Error(PRIVATE_DEFAULT)
   const isPrivate = (d: Dep) => scopes.some((scope) => d.name.startsWith(scope))
@@ -190,10 +200,12 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
   const before = await vulnsIn(tools.map((t) => [t, ...t.deps]))
   const hit = tools.flatMap((tool, i) => (before[i].size > 0 ? [{ tool, vulns: before[i] }] : []))
   const warnings: string[] = []
+  let failed = false
   const latest = await Promise.all(
     hit.map(({ tool }) =>
       resolveLatest(tool).catch((error: Error) => {
-        warnings.push(`Couldn't work out what upgrading ${tool.name} would install, so it's listed as having no upgrade: ${error.message.split('\n')[0]}`)
+        failed ||= isLookupFailure(error)
+        warnings.push(`Couldn't work out what upgrading ${tool.name} would install: ${error.message.split('\n')[0]}`)
         return null
       }),
     ),
@@ -217,8 +229,10 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
       usedBy: [],
       adds,
       upgrade: `npm install -g ${tool.name}@latest`,
+      remove: `npm uninstall -g ${tool.name}`,
+      untested: target === null,
       notes: [],
     }
   })
-  return { packages, notScanned: all.filter(isPrivate).map((t) => t.name), warnings }
+  return { packages, notScanned: all.filter(isPrivate).map((t) => t.name), warnings, failed }
 }

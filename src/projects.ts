@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, normalize, resolve } from 'node:path'
 import { isPackage, malwareIn, newIn, npmRegistries, pnpmRegistries, PRIVATE_DEFAULT, vulnsIn, type Dep } from './node.ts'
 import { isMajorJump, type Package } from './rank.ts'
-import { clean, isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
+import { clean, isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
 import { parseYaml, toYaml, type Yaml } from './yaml.ts'
 
 type Manager = 'npm' | 'pnpm'
@@ -305,8 +305,15 @@ export function safeWorkspace(text: string): string {
   return toYaml(settings).trimStart()
 }
 
+/** Why an update couldn't be tried, in words. */
+function whyNot(error: Error & { stderr?: string }, manager: Manager): string {
+  if (/ERESOLVE/.test(error.stderr ?? '')) return 'npm says its dependencies conflict with each other'
+  if (manager === 'pnpm' && isPnpmMissing(error)) return "pnpm isn't set up on this Mac"
+  return (error.stderr?.trim() || error.message).split('\n')[0]
+}
+
 /** Runs the suggested commands on a temporary copy, so what we claim they fix is what they fix. */
-async function tryUpdate(project: Project, isPublic: (name: string) => boolean): Promise<{ lock: Lock; commands: string[] }> {
+async function tryUpdate(project: Project, isPublic: (name: string) => boolean): Promise<{ lock: Lock; commands: string[]; bumpError?: Error }> {
   const { dir, manager, members } = project
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'fixfirst-')))
   try {
@@ -350,6 +357,7 @@ async function tryUpdate(project: Project, isPublic: (name: string) => boolean):
     const left = await vulnsIn(candidates.map((d) => [d]))
     const stuck = candidates.filter((_, i) => left[i].size > 0)
     const bumps: string[] = []
+    let bumpError: Error | undefined
     for (const { name, version } of stuck) {
       const stdout = await run('npm', ['view', name, 'versions', '--json'], { cwd: temp })
       const to = safeBump(version, [JSON.parse(stdout) as string | string[]].flat())
@@ -359,11 +367,12 @@ async function tryUpdate(project: Project, isPublic: (name: string) => boolean):
       try {
         commands.push(await attempt([...(manager === 'npm' ? ['install'] : update), ...bumps]))
         lock = read()
-      } catch {
-        // The bump conflicts with something else; what "update" alone fixes still stands.
+      } catch (error) {
+        // Usually a conflict with something else. What "update" alone fixes still stands.
+        bumpError = error as Error
       }
     }
-    return { lock, commands }
+    return { lock, commands, bumpError }
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }
@@ -416,6 +425,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
       const { project, vulns } = job
       let after: Map<string, Dep> | null = null
       let commands: string[] = []
+      let untested = false
       try {
         if (project.ownRegistry) throw new Error('it uses a private registry')
         if (project.skipped.length > 0) throw new Error("some of its packages don't come from the public npm registry")
@@ -424,9 +434,15 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
         if (result.lock.skipped.some(isPublic)) throw new Error('the updated packages come from another registry')
         after = (await vulnsIn([result.lock.deps.filter((d) => isPublic(d.name))]))[0]
         commands = result.commands
+        if (result.bumpError) {
+          untested = true
+          failed ||= isLookupFailure(result.bumpError)
+          warnings.push(`Couldn't test newer versions of the packages ${project.label} pins: ${whyNot(result.bumpError, project.manager)}`)
+        }
       } catch (error) {
-        const { stderr, message } = error as Error & { stderr?: string }
-        warnings.push(`Couldn't work out what updating ${project.label} would fix: ${/ERESOLVE/.test(stderr ?? '') ? 'npm says its dependencies conflict with each other' : project.manager === 'pnpm' && isPnpmMissing(error as Error) ? "pnpm isn't set up on this Mac" : (stderr?.trim() || message).split('\n')[0]}`)
+        untested = true
+        failed ||= isLookupFailure(error as Error)
+        warnings.push(`Couldn't work out what updating ${project.label} would fix: ${whyNot(error as Error, project.manager)}`)
       }
       const adds = after ? newIn(after, vulns) : []
       const bad = after && malwareIn(after)
@@ -448,6 +464,8 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
         command: 'none',
         requested: true,
         usedBy: [],
+        untested,
+        copies: project.copies,
         upgrade: after && !hasHiddenCharacters ? [`cd ${cdTarget(project.dir)}`, ...commands].join(' && ') : '',
         notes: [
           'commit first and run your tests afterwards, because this updates every dependency within your version ranges',

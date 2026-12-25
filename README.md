@@ -59,7 +59,7 @@ is not a failure, so that alone exits with 0.
 
 1. On [CISA's list](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) of vulnerabilities attackers have used
 2. Severity, including the CVSS v4 ratings that `brew vulns` shows as unknown. Known malicious npm
-   packages count as critical
+   packages count as critical, and are also listed above everything else with how to remove them
 3. Whether you use it: your shell runs it, your project ships it, or something you installed needs it
 4. How long the vulnerability has been public
 

@@ -6,7 +6,7 @@ import { scanNode, scanNpm } from './node.ts'
 import { getJson, osvRecords } from './osv.ts'
 import { scanProjects } from './projects.ts'
 import { scanSkills, type Review } from './skills.ts'
-import { rank, type Fix, type OsvRecord, type Package } from './rank.ts'
+import { isMalware, rank, type Fix, type Malware, type OsvRecord, type Package } from './rank.ts'
 import { clean, safeEnv } from './run.ts'
 
 const HELP = `fixfirst: the upgrades that fix real vulnerabilities on your Mac, most urgent first
@@ -116,6 +116,18 @@ function show(f: Fix, i: number): string {
     .join('\n')
 }
 
+function showMalware(m: Malware): string {
+  const where = m.packages.some((p) => p.startsWith(`${m.name} `)) ? '' : ` in ${[m.name, ...m.copies].join(', ')}`
+  return [
+    `REMOVE THIS: ${m.packages.join(', ')}${where} ${m.packages.length === 1 ? 'is' : 'are'} listed as malicious (${m.ids.join(', ')})`,
+    '   If it was ever installed, its code may have run. Change any passwords, tokens and keys this Mac could reach',
+    m.cleared ? '   An upgrade clears it' : '   No confirmed clean version, so remove it, or whatever brings it in',
+    m.command && `   $ ${m.command}`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
 function showSkills(r: Review): string {
   const names = (list: string[]) => list.map((n) => n + (r.runsCode.includes(n) ? '*' : '')).join(', ')
   const lines = [
@@ -139,6 +151,10 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' } } })
   if (values.help) return console.log(HELP)
   if (values.version) return console.log((JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version)
+  // npx only warns about this, and carries on.
+  if (Number(process.versions.node.split('.')[0]) < 22) {
+    throw new Error(`needs Node 22 or newer, and this is Node ${process.versions.node}. Get a newer one from https://nodejs.org or your version manager, then try again`)
+  }
   process.env = safeEnv(process.env)
 
   if (process.stderr.isTTY) console.error('Scanning. This takes about a minute, or longer with many projects.')
@@ -147,8 +163,9 @@ async function main() {
   // JSON escapes most control characters itself, but not these.
   if (values.json) return console.log(JSON.stringify(result, null, 2).replace(/[\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
 
-  const { fixes, unfixed, windowsOnly, notScanned, warnings, skills } = cleanAll(result)
+  const { fixes, unfixed, windowsOnly, malware, notScanned, warnings, skills } = cleanAll(result)
   const shown = values.all ? fixes : fixes.slice(0, 5)
+  for (const m of malware) console.log(`${showMalware(m)}\n`)
   for (const w of warnings) console.log(`Warning: ${w}\n`)
   if (result.incomplete) console.log('Part of the scan failed (see the warnings above), so this is NOT an all-clear.\n')
   console.log(`${result.incomplete ? 'Found so far: ' : ''}${plural(result.vulnerabilities, 'vulnerability', 'vulnerabilities')} in ${plural(result.packages, 'place')}.${positionals.length ? ` Checked ${plural(result.projects, 'project')}.` : ''} ${plural(fixes.length, 'upgrade')} would help.\n`)
@@ -158,9 +175,12 @@ async function main() {
   if (skills?.total) console.log(`${showSkills(skills)}\n`)
 
   const useless = unfixed.filter((u) => u.upgradeWontHelp)
-  const waiting = unfixed.filter((u) => !u.upgradeWontHelp && !fixes.some((f) => f.name === u.name))
+  const rest = unfixed.filter((u) => !u.upgradeWontHelp && !fixes.some((f) => f.name === u.name) && !u.ids.every(isMalware))
+  const untested = rest.filter((u) => u.untested)
+  const waiting = rest.filter((u) => !u.untested)
   const list = (us: typeof unfixed) => us.map((u) => `${u.name} (${u.exploitedIn ? 'EXPLOITED, ' : ''}${u.severity.toLowerCase()}${inSome(u.in)})`).join(', ')
   if (useless.length) console.log(`Upgrade exists, but no confirmed security fix in it: ${list(useless)}`)
+  if (untested.length) console.log(`Couldn't test an update, so there may be a fix (see the warnings above): ${list(untested)}`)
   if (waiting.length) console.log(`No fix found, or only in a major upgrade: ${list(waiting)}`)
   if (windowsOnly.length) console.log(`Ignored: ${plural(windowsOnly.length, 'Windows-only vulnerability', 'Windows-only vulnerabilities')}`)
   console.log(`Not checked: ${notScanned.length ? `${plural(notScanned.length, 'package')} with no public source to match, ` : ''}apps, ${positionals.length ? '' : 'your projects (give it a folder), '}and Node copies that aren't on your PATH`)
