@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { commandState, isFixedBy, type Finding } from '../src/brew.ts'
 import { scoreV4, severityV4 } from '../src/cvss.ts'
-import { isInstalled, nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
+import { isInstalled, isNewer, nodeTarget, nodeUpgrade, readTools } from '../src/node.ts'
 import { cdTarget, findProjects, isFromRegistry, mergeCopies, projectScopes, readNpmLock, readPnpmLock, safeBump, safeWorkspace } from '../src/projects.ts'
 import { findSkills, reviewSkills, treeHash, type Skill, type Source } from '../src/skills.ts'
 import { safeEnv } from '../src/run.ts'
@@ -75,6 +75,12 @@ test('CVSS v4 scores match the published examples', () => {
   assert.equal(scoreV4('CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H'), 10)
   assert.equal(scoreV4('CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N'), 0)
   assert.equal(severityV4('nonsense'), 'UNKNOWN')
+})
+
+test('only a higher version is newer, and a prerelease comes before its release', () => {
+  for (const [a, b] of [['1.10.0', '1.9.0'], ['2.0.0', '2.0.0-beta.1'], ['2.0.0-beta.10', '2.0.0-beta.2'], ['2.0.0-beta.1', '1.0.1'], ['3.0.0-1', '2.9.9']]) {
+    assert.deepEqual([isNewer(a, b), isNewer(b, a), isNewer(a, a)], [true, false, false], `${a} ${b}`)
+  }
 })
 
 test('major jumps treat 0.x minors as breaking', () => {

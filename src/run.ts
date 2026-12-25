@@ -29,6 +29,16 @@ export const clean = (s: string) => stripVTControlCharacters(s).replace(/[\x00-\
 export const isPnpmMissing = (error: Error & { code?: string; stderr?: string }) =>
   error.code === 'ENOENT' || /corepack|Network access disabled by the environment/i.test(`${error.stderr}${error.message}`)
 
+/** Text on its own, or what's true of one named thing (" was NOT checked: ..."), so that many alike can be shown as one. */
+export type Warning = string | { name: string; text: string }
+
+/** Why an update couldn't be tested, in words. */
+export function whyNot(error: Error & { stderr?: string }, manager: 'npm' | 'pnpm'): string {
+  if (/ERESOLVE/.test(error.stderr ?? '')) return 'npm says its dependencies conflict with each other'
+  if (manager === 'pnpm' && isPnpmMissing(error)) return "pnpm isn't set up on this Mac"
+  return (error.stderr?.trim() || error.message).split('\n')[0]
+}
+
 /** A command or online service failed us, unlike a conflict or a package that isn't there, which trying again won't change. */
 export const isLookupFailure = (error: Error & { stderr?: string }) =>
   ('cmd' in error || 'url' in error) && !isPnpmMissing(error) && !/ERESOLVE|ETARGET|E404|NO_MATCHING_VERSION|FETCH_404/.test(`${error.stderr}${error.message}`)

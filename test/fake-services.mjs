@@ -11,7 +11,7 @@ globalThis.fetch = async (url, init) => {
   }
   if (url.includes('/v1/vulns/GONE')) return new Response('', { status: 404 })
   if (url.includes('/v1/vulns/')) return reply({ id: url.split('/').at(-1), summary: 'Bad\x1b[2K\nthing', database_specific: { severity: 'HIGH' } })
-  if (url.includes('cisa.gov')) return reply({ vulnerabilities: [] })
+  if (url.includes('cisa.gov')) return reply({ vulnerabilities: [{ cveID: 'CVE-KEV', vendorProject: 'Acme', product: 'Server' }] })
   if (url.endsWith('/dist/index.json')) return reply([])
   return reply({})
 }

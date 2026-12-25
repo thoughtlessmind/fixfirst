@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, normalize, resolve } from 'node:path'
 import { isPackage, malwareIn, newIn, npmRegistries, pnpmRegistries, PRIVATE_DEFAULT, vulnsIn, type Dep } from './node.ts'
 import { isMajorJump, type Package } from './rank.ts'
-import { clean, isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
+import { clean, isLookupFailure, isPublicRegistry, run, tilde, whyNot, type Warning } from './run.ts'
 import { parseYaml, toYaml, type Yaml } from './yaml.ts'
 
 type Manager = 'npm' | 'pnpm'
@@ -168,10 +168,9 @@ function scopesFor(dir: string): string[] | null {
   }
 }
 
-export function findProjects(root: string): { projects: Project[]; warnings: string[]; failed: boolean } {
+export function findProjects(root: string): { projects: Project[]; warnings: Warning[]; failed: boolean } {
   const projects: Project[] = []
-  const warnings: string[] = []
-  const unlocked: string[] = []
+  const warnings: Warning[] = []
   let failed = false
   /** Folders whose dependencies are in a lockfile further up. */
   const covered = new Set<string>()
@@ -187,18 +186,18 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
       try {
         const { packageManager, dependencies, devDependencies, optionalDependencies } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Manifest
         const wanted = strings([dependencies, devDependencies, optionalDependencies]).filter((spec) => !/^(workspace|file|link):/.test(spec))
-        if (!isLocked && wanted.length > 0) unlocked.push(label)
+        if (!isLocked && wanted.length > 0) warnings.push({ name: label, text: " was NOT checked: there's no lockfile" })
         const found = (['npm', 'pnpm'] as const).filter((m) => has(LOCKS[m]))
         const declared = found.filter((m) => packageManager?.startsWith(`${m}@`))
         const used = declared.length ? declared : found
         for (const m of found.filter((m) => !used.includes(m))) {
           warnings.push(`${label} has a leftover ${LOCKS[m]}: its package.json says it uses ${used[0]}. Ignored it.`)
         }
-        if (found.length === 0 && others.length > 0) warnings.push(`${label} was NOT checked: fixfirst can't read ${others[0]} yet`)
+        if (found.length === 0 && others.length > 0) warnings.push({ name: label, text: ` was NOT checked: fixfirst can't read ${others[0]} yet` })
         const scopes = found.length ? scopesFor(dir) : []
         if (found.length && scopes === null) {
           coversAll = true
-          warnings.push(`${label} was NOT checked: it uses a private registry, or settings fixfirst can't read, so its package names shouldn't be sent out`)
+          warnings.push({ name: label, text: " was NOT checked: a private registry, or settings fixfirst can't read, mean its package names shouldn't be sent out" })
         } else if (scopes) {
           for (const manager of used) {
             const lock = readFileSync(join(dir, LOCKS[manager]), 'utf8')
@@ -221,7 +220,7 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
       } catch (error) {
         failed = true
         coversAll = true
-        warnings.push(`${label} was NOT checked: ${(error as Error).message}`)
+        warnings.push({ name: label, text: ` was NOT checked: ${(error as Error).message}` })
       }
     }
     for (const e of entries) {
@@ -230,16 +229,12 @@ export function findProjects(root: string): { projects: Project[]; warnings: str
           visit(join(dir, e.name), coversAll)
         } catch (error) {
           failed = true
-          warnings.push(`${label}/${e.name} was NOT checked: ${(error as Error).message}`)
+          warnings.push({ name: `${label}/${e.name}`, text: ` was NOT checked: ${(error as Error).message}` })
         }
       }
     }
   }
   visit(resolve(root), false)
-  if (unlocked.length > 0) {
-    const more = unlocked.length > 3 ? ` and ${unlocked.length - 3} more` : ''
-    warnings.push(`Dependencies NOT checked, because there's no lockfile: ${unlocked.slice(0, 3).join(', ')}${more}`)
-  }
   return { projects, warnings, failed }
 }
 
@@ -303,13 +298,6 @@ export function safeWorkspace(text: string): string {
   refuseOutside(strings([settings.catalog, settings.catalogs, settings.overrides, settings.packageExtensions]))
   if (strings(settings.packages).some(isUnsafePattern)) throw new Error('a workspace folder may be outside the project')
   return toYaml(settings).trimStart()
-}
-
-/** Why an update couldn't be tried, in words. */
-function whyNot(error: Error & { stderr?: string }, manager: Manager): string {
-  if (/ERESOLVE/.test(error.stderr ?? '')) return 'npm says its dependencies conflict with each other'
-  if (manager === 'pnpm' && isPnpmMissing(error)) return "pnpm isn't set up on this Mac"
-  return (error.stderr?.trim() || error.message).split('\n')[0]
 }
 
 /** Runs the suggested commands on a temporary copy, so what we claim they fix is what they fix. */
@@ -378,8 +366,8 @@ async function tryUpdate(project: Project, isPublic: (name: string) => boolean):
   }
 }
 
-export async function scanProjects(roots: string[], progress = (_: string) => {}): Promise<{ packages: Package[]; warnings: string[]; projects: number; failed: boolean }> {
-  const warnings: string[] = []
+export async function scanProjects(roots: string[], progress = (_: string) => {}): Promise<{ packages: Package[]; warnings: Warning[]; projects: number; failed: boolean }> {
+  const warnings: Warning[] = []
   const all = new Map<string, Project>()
   let failed = false
   for (const root of roots) {
@@ -391,7 +379,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
     } catch (error) {
       failed = true
       const why = { ENOENT: "there's no such folder", ENOTDIR: "it isn't a folder" }[(error as { code?: string }).code ?? ''] ?? (error as Error).message
-      warnings.push(`${root} was NOT checked: ${why}`)
+      warnings.push({ name: root, text: ` was NOT checked: ${why}` })
     }
   }
   if (all.size === 0) return { packages: [], warnings, projects: 0, failed }
@@ -410,7 +398,7 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
   const projects = mergeCopies(usable)
   for (const p of projects) {
     const hidden = p.skipped.length + p.deps.filter((d) => !isPublic(d.name)).length
-    if (hidden > 0) warnings.push(`${p.label}: ${hidden} ${hidden === 1 ? 'package was' : 'packages were'} NOT checked, because they don't come from the public npm registry`)
+    if (hidden > 0) warnings.push({ name: `${hidden} ${hidden === 1 ? 'package' : 'packages'} in ${p.label}`, text: ` ${hidden === 1 ? 'was' : 'were'} NOT checked: not from the public npm registry` })
     p.deps = p.deps.filter((d) => isPublic(d.name))
     p.skipped = p.skipped.filter(isPublic)
   }
@@ -437,12 +425,12 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
         if (result.bumpError) {
           untested = true
           failed ||= isLookupFailure(result.bumpError)
-          warnings.push(`Couldn't test newer versions of the packages ${project.label} pins: ${whyNot(result.bumpError, project.manager)}`)
+          warnings.push({ name: project.label, text: ` was checked, but newer versions of pinned packages couldn't be tested: ${whyNot(result.bumpError, project.manager)}` })
         }
       } catch (error) {
         untested = true
         failed ||= isLookupFailure(error as Error)
-        warnings.push(`Couldn't work out what updating ${project.label} would fix: ${whyNot(error as Error, project.manager)}`)
+        warnings.push({ name: project.label, text: ` was checked, but the update couldn't be tested: ${whyNot(error as Error, project.manager)}` })
       }
       const adds = after ? newIn(after, vulns) : []
       const bad = after && malwareIn(after)
@@ -468,10 +456,10 @@ export async function scanProjects(roots: string[], progress = (_: string) => {}
         copies: project.copies,
         upgrade: after && !hasHiddenCharacters ? [`cd ${cdTarget(project.dir)}`, ...commands].join(' && ') : '',
         notes: [
-          'commit first and run your tests afterwards, because this updates every dependency within your version ranges',
+          'commit first, because this updates every dependency within your version ranges',
           ...(hasHiddenCharacters ? [`its folder name has hidden characters, so check it before you run: ${commands.join(' && ')}`] : []),
-          ...(project.copies.length ? [`the same lockfile is in ${project.copies.join(', ')}, so repeat it there`] : []),
         ],
+        after: ['run your tests', ...(project.copies.length ? [`repeat it in ${project.copies.join(', ')}, which has the same lockfile`] : [])],
       })
       progress(`Tried ${packages.length} of ${total} projects`)
     }

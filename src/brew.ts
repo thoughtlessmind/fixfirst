@@ -24,6 +24,7 @@ async function brew<T>(...args: string[]): Promise<T> {
   // No auto-update: a scan must not change anything on the machine.
   const result = await run('brew', args, { timeout: 300_000, env: { HOMEBREW_NO_AUTO_UPDATE: '1' } }).catch((error) => error as Error & { stdout?: string; stderr?: string; code?: string })
   if (typeof result !== 'string' && result.code === 'ENOENT') throw result
+  if (typeof result !== 'string' && /unknown command/i.test(result.stderr ?? '')) throw new Error('it needs Homebrew 7 or newer. Run "brew update", then try again')
   try {
     // `brew vulns` exits 1 when it finds something, so judge by the output instead.
     return JSON.parse(typeof result === 'string' ? result : (result.stdout ?? '')) as T

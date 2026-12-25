@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { getJson, vulnIds, type Query } from './osv.ts'
 import { isMalware, type Package, type Vuln } from './rank.ts'
-import { isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde } from './run.ts'
+import { isLookupFailure, isPnpmMissing, isPublicRegistry, run, tilde, whyNot, type Warning } from './run.ts'
 
 type Release = { version: string; lts: string | false }
 type Schedule = Record<string, { end: string }>
@@ -74,9 +74,7 @@ export async function scanNode(now: Date): Promise<{ packages: Package[]; warnin
     const home = tilde(dirname(dirname(c.execPath)))
     const upgrade = c.to ? nodeUpgrade(c.execPath, c.version, c.to) : ''
     const stays = `${c.version} stays installed until you remove it`
-    const next = c.to && isInstalled(c.execPath, c.version, c.to)
-      ? `${c.to} is already installed, so open a new terminal and run "node -v" first; you only need this if it isn't ${c.to}`
-      : /^(mise|volta) /.test(upgrade) ? stays : `afterwards, switch to ${c.to}; ${stays}`
+    const installed = c.to !== null && isInstalled(c.execPath, c.version, c.to)
     return {
       name: c.command === 'active' ? 'Node.js' : `Node.js in ${home}`,
       from: c.version,
@@ -87,10 +85,12 @@ export async function scanNode(now: Date): Promise<{ packages: Package[]; warnin
       requested: true,
       usedBy: [],
       upgrade,
-      notes: [
-        ...(upgrade ? [next] : [`update it with whatever installed it in ${home}`]),
-        ...(c.command === 'active' && !upgrade.includes('--reinstall-packages-from') ? ['your global npm packages stay with the old Node, so reinstall them on the new one'] : []),
+      notes: upgrade && installed ? [`${c.to} is already installed, so open a new terminal and run "node -v"; you only need this if it isn't ${c.to}`] : [],
+      after: [
+        ...(upgrade && !installed ? [/^(mise|volta) /.test(upgrade) ? stays : `switch to ${c.to}; ${stays}`] : []),
+        ...(c.command === 'active' && !upgrade.includes('--reinstall-packages-from') ? ['reinstall your global npm packages, because they stay with the old Node'] : []),
       ],
+      howTo: upgrade ? undefined : `use whatever installed it in ${home}`,
     }
   })
   return { packages, warnings }
@@ -120,6 +120,13 @@ export function readTools(root: string): Tool[] {
 }
 
 type Lock = { packages: Record<string, { name?: string; version?: string }> }
+
+/** Compares versions the way npm does: 2.0.0-beta.1 comes before 2.0.0. */
+export function isNewer(a: string, b: string): boolean {
+  const [[coreA, preA], [coreB, preB]] = [a, b].map((v) => /^([^-+]*)(?:-([^+]*))?/.exec(v)!.slice(1))
+  const compare = (x: string, y: string) => x.localeCompare(y, 'en', { numeric: true })
+  return (compare(coreA, coreB) || (preA && preB ? compare(preA, preB) : Number(!preA) - Number(!preB))) > 0
+}
 
 /** What installing the newest version would really put on disk. Runs no package code. */
 async function resolveLatest({ name, version }: Dep): Promise<Tool> {
@@ -190,7 +197,7 @@ export async function pnpmRegistries(): Promise<{ isDefaultPublic: boolean; scop
   return { isDefaultPublic: (!registry || isPublicRegistry(registry)) && !hidden.some(isDefault), scopes: hidden.map((scope) => `${scope}/`) }
 }
 
-export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: string[]; failed: boolean }> {
+export async function scanNpm(): Promise<{ packages: Package[]; notScanned: string[]; warnings: Warning[]; failed: boolean }> {
   const [root, { isDefaultPublic, scopes }] = await Promise.all([run('npm', ['root', '-g']), npmRegistries()])
   if (!isDefaultPublic) throw new Error(PRIVATE_DEFAULT)
   const isPrivate = (d: Dep) => scopes.some((scope) => d.name.startsWith(scope))
@@ -199,13 +206,13 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
 
   const before = await vulnsIn(tools.map((t) => [t, ...t.deps]))
   const hit = tools.flatMap((tool, i) => (before[i].size > 0 ? [{ tool, vulns: before[i] }] : []))
-  const warnings: string[] = []
+  const warnings: Warning[] = []
   let failed = false
   const latest = await Promise.all(
     hit.map(({ tool }) =>
       resolveLatest(tool).catch((error: Error) => {
         failed ||= isLookupFailure(error)
-        warnings.push(`Couldn't work out what upgrading ${tool.name} would install: ${error.message.split('\n')[0]}`)
+        warnings.push({ name: tool.name, text: ` was checked, but the upgrade couldn't be tested: ${whyNot(error, 'npm')}` })
         return null
       }),
     ),
@@ -218,7 +225,7 @@ export async function scanNpm(): Promise<{ packages: Package[]; notScanned: stri
     const adds = target ? newIn(after.get(tool.name)!, vulns) : []
     const bad = target && malwareIn(after.get(tool.name)!)
     if (bad) warnings.push(`Don't upgrade ${tool.name} to ${target!.version}: that would install ${bad.inside}, which is listed as malicious (${bad.id})`)
-    const to = target && !bad && target.version !== tool.version ? target.version : null
+    const to = target && !bad && isNewer(target.version, tool.version) ? target.version : null
     return {
       name: tool.name,
       from: tool.version,

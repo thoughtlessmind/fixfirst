@@ -7,7 +7,7 @@ import { getJson, osvRecords } from './osv.ts'
 import { scanProjects } from './projects.ts'
 import { scanSkills, type Review } from './skills.ts'
 import { isMalware, rank, type Fix, type Malware, type OsvRecord, type Package } from './rank.ts'
-import { clean, safeEnv } from './run.ts'
+import { clean, safeEnv, type Warning } from './run.ts'
 
 const HELP = `fixfirst: the upgrades that fix real vulnerabilities on your Mac, most urgent first
 
@@ -17,7 +17,7 @@ Checks Homebrew packages, the Node.js copies on your PATH, and global npm packag
 Also lists the AI skills and Claude Code plugins worth a look.
 Give it folders to check the npm and pnpm projects in them too.
 
-  --all          show every fix, not just the top 5
+  --all          show every fix, not just the top 5, and every name in the warnings
   --json         print everything as JSON
   -v, --version  show the version
   -h, --help     show this message
@@ -39,11 +39,11 @@ function cleanAll<T>(value: T): T {
   return value
 }
 
-type Source = { projects?: number; packages: Package[]; records?: Map<string, OsvRecord>; notScanned?: string[]; warnings?: string[]; failed?: boolean }
+type Source = { projects?: number; packages: Package[]; records?: Map<string, OsvRecord>; notScanned?: string[]; warnings?: Warning[]; failed?: boolean }
 
 async function scan(folders: string[], now: Date) {
   const progress = (text: string) => process.stderr.isTTY && console.error(text)
-  const warnings: string[] = []
+  const warnings: Warning[] = []
   let incomplete = false
   const source = (name: string, work: Promise<Source>) =>
     work
@@ -92,6 +92,23 @@ async function scan(folders: string[], now: Date) {
 
 const inSome = (names: string[]) => (names.length ? ` in ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}` : '')
 
+/** One line for each reason, however many things it's true of. */
+function groupWarnings(warnings: Warning[], all?: boolean): string[] {
+  const reason = (w: Warning) => (typeof w === 'string' ? w : w.text.replace(/^ was /, ' were '))
+  return [...Map.groupBy(warnings, reason)].map(([text, group]) => {
+    const names = [...new Set(group.flatMap((w) => (typeof w === 'string' ? [] : [w.name])))]
+    if (names.length < 2) return typeof group[0] === 'string' ? text : group[0].name + group[0].text
+    const shown = all ? names : names.slice(0, 3)
+    return `${shown.join(', ')}${names.length > shown.length ? ` and ${names.length - shown.length} more (--all lists them)` : ''}${text}`
+  })
+}
+
+/** The flaw may be shared code, so the product attackers went for is often another one. */
+function whoWasAttacked(f: Fix): string {
+  const isSame = !f.project && f.exploitedIn!.toLowerCase().includes(f.name.toLowerCase())
+  return `Attackers have used ${isSame ? 'this' : 'the same flaw'} against ${f.exploitedIn}${isSame ? '' : `. ${f.project ? 'This project' : f.name} has it too`}`
+}
+
 function whoRunsIt(f: Fix): string {
   const by = f.usedBy.length ? `used by ${f.usedBy.slice(0, 3).join(', ')}${f.usedBy.length > 3 ? ` and ${f.usedBy.length - 3} more` : ''}` : ''
   if (f.command === 'active') return ['your shell runs this copy', by].filter(Boolean).join('; ')
@@ -107,10 +124,12 @@ function show(f: Fix, i: number): string {
     f.worst && `   Worst: ${f.worst}`,
     f.devFixes > 0 && `   ${f.devFixes === f.fixes.length ? 'All' : f.devFixes} of these are only in development dependencies`,
     f.adds.length > 0 && `   Brings in ${plural(f.adds.length, 'vulnerability', 'vulnerabilities')} you don't have now, the worst rated ${f.adds[0].severity.toLowerCase()}: ${f.adds.slice(0, 3).map((v) => v.id).join(', ')}`,
-    f.exploitedIn && `   Attackers have used this against: ${f.exploitedIn}`,
+    f.exploitedIn && `   ${whoWasAttacked(f)}`,
     !f.project && `   Who runs it: ${whoRunsIt(f)}`,
     f.notes.length > 0 && `   Before upgrading: ${f.notes.join('; ')}`,
     f.upgrade && `   $ ${f.upgrade}`,
+    f.howTo && `   To upgrade: ${f.howTo}`,
+    !!f.after?.length && `   After upgrading: ${f.after.join('; ')}`,
   ]
     .filter(Boolean)
     .join('\n')
@@ -161,12 +180,13 @@ async function main() {
   const result = await scan(positionals, new Date())
   if (result.incomplete) process.exitCode = 1
   // JSON escapes most control characters itself, but not these.
-  if (values.json) return console.log(JSON.stringify(result, null, 2).replace(/[\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
+  if (values.json) return console.log(JSON.stringify({ ...result, warnings: result.warnings.map((w) => (typeof w === 'string' ? w : w.name + w.text)) }, null, 2).replace(/[\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
 
   const { fixes, unfixed, windowsOnly, malware, notScanned, warnings, skills } = cleanAll(result)
   const shown = values.all ? fixes : fixes.slice(0, 5)
   for (const m of malware) console.log(`${showMalware(m)}\n`)
-  for (const w of warnings) console.log(`Warning: ${w}\n`)
+  for (const w of groupWarnings(warnings, values.all)) console.log(`Warning: ${w}`)
+  if (warnings.length) console.log()
   if (result.incomplete) console.log('Part of the scan failed (see the warnings above), so this is NOT an all-clear.\n')
   console.log(`${result.incomplete ? 'Found so far: ' : ''}${plural(result.vulnerabilities, 'vulnerability', 'vulnerabilities')} in ${plural(result.packages, 'place')}.${positionals.length ? ` Checked ${plural(result.projects, 'project')}.` : ''} ${plural(fixes.length, 'upgrade')} would help.\n`)
   for (const [i, f] of shown.entries()) console.log(`${show(f, i)}\n`)

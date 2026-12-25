@@ -15,7 +15,7 @@ Part of a real run, with the project renamed:
 1. ruby 4.0.7 → 4.0.10_1  [CRITICAL, EXPLOITED]
    Fixes 2 vulnerabilities. Oldest has been public for 72 days
    Worst: Integer Overflow or Wraparound in GitLab
-   Attackers have used this against: GitLab Community Edition and Enterprise Edition
+   Attackers have used the same flaw against GitLab Community Edition and Enterprise Edition. ruby has it too
    Who runs it: your shell runs a different copy; this one is used by cocoapods
    $ brew upgrade ruby
 
@@ -23,8 +23,9 @@ Part of a real run, with the project renamed:
    Fixes 83 vulnerabilities; 1 would remain in prismjs 1.27.0. Oldest has been public for 315 days
    Worst: Next.js: Unauthenticated Remote Code Execution in Image Optimization API when SVG files are used (in next 16.1.6)
    23 of these are only in development dependencies
-   Before upgrading: commit first and run your tests afterwards, because this updates every dependency within your version ranges
+   Before upgrading: commit first, because this updates every dependency within your version ranges
    $ cd ~/code/shop && pnpm update && pnpm update next@16.5.3
+   After upgrading: run your tests
 
 Skills to review (67 skills and plugins found)
   Doesn't match what was installed (edited, or an old copy): research
@@ -40,7 +41,7 @@ compare against the newest versions.
 
 | Option | What it does |
 |---|---|
-| `--all` | Shows every fix, not just the top five |
+| `--all` | Shows every fix, not just the top five, and every name in the warnings |
 | `--json` | Prints everything as JSON |
 | `--version`, `--help` | Shows the version or the help |
 

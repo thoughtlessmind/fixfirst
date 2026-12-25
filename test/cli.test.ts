@@ -27,7 +27,7 @@ fs.appendFileSync(${JSON.stringify(join(root, 'npm.log'))}, JSON.stringify({ arg
 if (args[0] === 'config') console.log(JSON.stringify({ registry: process.env.FAKE_REGISTRY || 'https://registry.npmjs.org/', '@corp:registry': 'https://npm.corp.example/' }))
 if (args[0] === 'root') console.log(${JSON.stringify(join(root, 'global'))})
 if (process.env.FAKE_FAIL?.startsWith(args[0] + ' ')) { console.error(process.env.FAKE_FAIL); process.exit(1) }
-if (args[0] === 'view') console.log('["1.0.0","1.0.1"]')
+if (args[0] === 'view') console.log(process.env.FAKE_VERSIONS || '["1.0.0","1.0.1"]')
 if (args[0] === 'update') fs.writeFileSync('package-lock.json', process.env.FAKE_UPDATED)
 if (args[0] === 'install') fs.writeFileSync('package-lock.json', JSON.stringify({ packages: { 'node_modules/tool': { version: '1.0.1' } } }))
 `,
@@ -110,7 +110,7 @@ test('packages from other registries are counted, and yarn\'s mirror is public',
     file(`${dir}/package-lock.json`, lock('1.0.0', host))
   }
   assert.match(run([join(root, 'mirror')]).stdout, /1 vulnerability in 1 place/)
-  assert.match(run([join(root, 'corp')]).stdout, /corp: 1 package was NOT checked/)
+  assert.match(run([join(root, 'corp')]).stdout, /1 package in \S*corp was NOT checked/)
 })
 
 test('with a private default registry, no package name is sent', (t) => {
@@ -165,7 +165,7 @@ test('folders without a lockfile are named, but workspace members are not', (t) 
   file('code/app/packages/ui/package.json', '{"dependencies":{"bad":"1"}}')
   file('code/app/examples/demo/package.json', '{"dependencies":{"bad":"1"}}')
   const { stdout } = run([join(root, 'code')])
-  assert.match(stdout, /no lockfile: \S*examples\/demo, \S*code\/loose\n/)
+  assert.match(stdout, /Warning: \S*examples\/demo, \S*code\/loose were NOT checked: there's no lockfile\n/)
 })
 
 test('a global tool that npm does not know is not matched with a stranger\'s', (t) => {
@@ -203,7 +203,7 @@ test('pnpm gets only safe flags and files', (t) => {
     '.npmrc': 'git=./evil\n',
   })
   // The private scope means there's something to skip, but the update can still be tried.
-  assert.match(run([join(root, 'p')]).stdout, /1 package was NOT checked[^]*pnpm -r update\n/)
+  assert.match(run([join(root, 'p')]).stdout, /1 package in \S*p was NOT checked[^]*pnpm -r update\n/)
   const { args, files, protocol } = JSON.parse(read('pnpm.log').split('\n')[0])
   assert.deepEqual(args, ['-r', 'update', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile'])
   assert.equal(protocol, 'none')
@@ -333,6 +333,42 @@ test('malware you already have comes first, with how to remove it', (t) => {
   assert.doesNotMatch(run([], { osv: { 'tool@1.0.0': ['GHSA-1'] } }).stdout, /REMOVE THIS/)
 })
 
+test('a prerelease newer than the latest release is not downgraded', (t) => {
+  const { file, run } = setup(t)
+  file('global/tool/package.json', '{"name":"tool","version":"2.0.0-beta.1"}')
+  const { stdout } = run([], { osv: { 'tool@2.0.0-beta.1': ['GHSA-1'] }, env: { FAKE_VERSIONS: '["1.0.1","2.0.0-beta.1"]' } })
+  assert.match(stdout, /0 upgrades would help[^]*No fix found[^\n]*tool \(high\)/)
+})
+
+test('warnings with the same reason share a line, and --all and --json name everything', (t) => {
+  const { root, file, run } = setup(t)
+  for (const n of [1, 2, 3, 4, 5]) {
+    file(`code/y${n}/package.json`, '{"dependencies":{"bad":"1"}}')
+    file(`code/y${n}/yarn.lock`, '')
+  }
+  const code = join(root, 'code')
+  assert.match(run([code]).stdout, /^Warning: \S*y1, \S*y2, \S*y3 and 2 more \(--all lists them\) were NOT checked: fixfirst can't read yarn\.lock yet$/m)
+  assert.match(run([code, '--all']).stdout, /y4, \S*y5 were NOT checked/)
+  const { warnings } = JSON.parse(run([code, '--json']).stdout) as { warnings: string[] }
+  assert.equal(warnings.filter((w) => /y\d was NOT checked/.test(w)).length, 5)
+})
+
+test('an exploited flaw names the product attackers went for, and steps come in order', (t) => {
+  const { root, project, run } = setup(t)
+  project('app')
+  const { stdout } = run([join(root, 'app')], { osv: { 'bad@1.0.0': ['CVE-KEV'] } })
+  assert.match(stdout, /Attackers have used the same flaw against Acme Server\. This project has it too/)
+  assert.match(stdout, /Before upgrading: commit first[^\n]*\n   \$ [^\n]*\n   After upgrading: run your tests\n/)
+})
+
+test('an old Homebrew gets told what to do', (t) => {
+  const { file, run } = setup(t)
+  file('bin/brew', '#!/bin/sh\n[ "$1" = vulns ] || { echo "{\\"formulae\\":[]}"; exit 0; }\necho "Error: Unknown command: brew vulns" >&2\nexit 1\n', 0o755)
+  const { stdout, status } = run([])
+  assert.match(stdout, /Homebrew NOT checked: it needs Homebrew 7 or newer\. Run "brew update"/)
+  assert.equal(status, 1)
+})
+
 test('an unreadable lockfile or missing advisory details make the run incomplete', (t) => {
   const { root, file, project, run } = setup(t)
   project('app')
@@ -351,7 +387,7 @@ test('a private scope above the real folder counts when you pass a link to it', 
   pnpmProject('ws/app', { 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n\npackages:\n\n  '@other/x@1.0.0':\n    resolution: {integrity: x}\n\n  bad@1.0.0:\n    resolution: {integrity: x}\n" })
   file('ws/.npmrc', '@other:registry=https://npm.other.example/\n')
   symlinkSync(join(root, 'ws/app'), join(root, 'link'))
-  assert.match(run([join(root, 'link')]).stdout, /1 package was NOT checked/)
+  assert.match(run([join(root, 'link')]).stdout, /1 package in \S*link was NOT checked/)
   assert.match(read('web.log'), /"bad"/)
   assert.doesNotMatch(read('web.log'), /@other/)
 })

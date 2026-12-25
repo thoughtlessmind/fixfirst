@@ -44,7 +44,12 @@ export type Package = {
   untested?: boolean
   /** Other projects with the very same lockfile. */
   copies?: string[]
+  /** What to know or do before upgrading. */
   notes: string[]
+  /** What to do afterwards. */
+  after?: string[]
+  /** How to upgrade, in words, when there is no command for it. */
+  howTo?: string
 }
 export type Known = {
   records: Map<string, OsvRecord>
